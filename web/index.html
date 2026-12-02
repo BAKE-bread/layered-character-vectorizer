@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>层构 · 角色分层多边形矢量工作台</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <strong>层构</strong>
+        <span class="brand-sub">Layered Character Vector Generator</span>
+      </div>
+    </div>
+    <div class="topbar-badges">
+      <span class="chip chip-ok" id="deviceBadge">● 本机离线推理</span>
+      <span class="chip" id="modelBadge">模型就绪检查中</span>
+    </div>
+  </header>
+
+  <main class="studio-grid">
+    <!-- Left Column: Input, Abstraction Mode & Showcase -->
+    <aside class="panel panel-controls" aria-label="输入与生成控制">
+      <section class="block">
+        <div class="block-head">
+          <h2>角色原图</h2>
+          <span class="meta-note">PNG / JPG / WebP · ≤25 MB</span>
+        </div>
+        <label class="dropzone" id="dropzone">
+          <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp">
+          <span class="drop-title">选择或拖入单角色插画</span>
+          <span class="drop-hint">适合立绘、全身角色图及透明底 PNG；自动剥离背景并消融线稿</span>
+        </label>
+      </section>
+
+      <section class="block">
+        <div class="block-head">
+          <h2>构成档位</h2>
+          <span class="meta-note" id="cacheHint">同图切档秒级重算</span>
+        </div>
+        <div class="preset-group" id="presetGroup" role="radiogroup" aria-label="抽象档位">
+          <button type="button" class="preset-card active" data-preset="standard">
+            <span class="preset-name">标准层构</span>
+            <span class="preset-desc">保留发型、服饰折面与标志配饰，无五官纯色直边面</span>
+          </button>
+          <button type="button" class="preset-card" data-preset="detailed">
+            <span class="preset-name">精细折面</span>
+            <span class="preset-desc">保留更多裙褶、发束层次与细部装饰块面</span>
+          </button>
+          <button type="button" class="preset-card" data-preset="puzzle">
+            <span class="preset-name">印象谜题</span>
+            <span class="preset-desc">大尺度几何块面与代表色，适合角色竞猜与极简海报</span>
+          </button>
+        </div>
+
+        <details class="advanced-box">
+          <summary>几何与底色细调</summary>
+          <div class="advanced-fields">
+            <label class="slider-field">
+              <span>目标色面数上限 <strong id="regionsVal">48</strong></span>
+              <input type="range" id="regionsInput" min="16" max="96" step="2" value="48">
+            </label>
+            <label class="slider-field">
+              <span>折线棱角力度 <strong id="tolVal">1.15%</strong></span>
+              <input type="range" id="tolInput" min="0.45" max="2.40" step="0.05" value="1.15">
+            </label>
+            <div class="inline-row">
+              <label class="color-field">
+                <span>纸张底色</span>
+                <input type="color" id="paperColor" value="#FAF7F0">
+              </label>
+              <label class="check-field">
+                <input type="checkbox" id="transparentBg">
+                <span>透明背景</span>
+              </label>
+            </div>
+            <button type="button" id="applyParamsBtn" class="btn btn-secondary" disabled>应用几何细调</button>
+          </div>
+        </details>
+
+        <button type="button" id="generateBtn" class="btn btn-primary" disabled>生成分层矢量稿</button>
+      </section>
+
+      <section class="block">
+        <div class="block-head">
+          <h2>内置实测样张</h2>
+          <span class="meta-note">点击直接体验</span>
+        </div>
+        <div class="showcase-list" id="showcaseList"></div>
+      </section>
+
+      <section class="block storage-block" aria-label="本机数据存储说明">
+        <div class="block-head">
+          <h2>本机存储位置</h2>
+          <span class="meta-note">不上传云端 · 不删改原图</span>
+        </div>
+        <div class="storage-lines" id="storageInfo">
+          <div>感知缓存：<code id="workPath">work/</code></div>
+          <div>导出目录：<code id="outputPath">output/</code></div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Center & Right: Canvas Stage + Semantic Layer Inspector -->
+    <section class="stage-column" aria-label="画板与分层检视">
+      <div class="stage-toolbar">
+        <div class="title-group">
+          <h1 id="artTitle">角色设计画板</h1>
+          <span class="status-pill" id="statusText" role="status" aria-live="polite">正在加载内置示例…</span>
+        </div>
+        <div class="view-tabs" role="tablist" aria-label="视图模式">
+          <button type="button" class="tab-btn active" data-view="color">彩色成稿</button>
+          <button type="button" class="tab-btn" data-view="neutral">中性结构稿</button>
+          <button type="button" class="tab-btn" data-view="compare">并排看原图</button>
+        </div>
+      </div>
+
+      <div class="canvas-board" id="canvasBoard">
+        <figure class="pane source-pane" id="sourcePane" hidden>
+          <div class="pane-head"><span>输入原图</span></div>
+          <div class="media-wrap">
+            <img id="sourceImg" alt="输入角色原图">
+          </div>
+        </figure>
+        <figure class="pane vector-pane" id="vectorPane">
+          <div class="pane-head">
+            <span id="vectorCaption">分层多边形 SVG（点击画面色块可直接换色）</span>
+            <span class="metrics-bar" id="metricsBar"></span>
+          </div>
+          <div class="media-wrap svg-stage" id="svgStage">
+            <div class="empty-hint" id="emptyHint">选择左侧样张或拖入角色图片开始构建</div>
+          </div>
+        </figure>
+      </div>
+
+      <div class="inspector-grid">
+        <section class="panel inspector-card">
+          <div class="block-head">
+            <h2>语义图层树 (<code>&lt;g&gt;</code>)</h2>
+            <button type="button" id="showAllLayersBtn" class="btn-link">全部显示</button>
+          </div>
+          <p class="inspector-note">悬停可高亮对应部件，点击开关可单独隐藏或导出指定层。</p>
+          <div class="layer-list" id="layerList"></div>
+        </section>
+
+        <section class="panel inspector-card">
+          <div class="block-head">
+            <h2>调色板与导出</h2>
+            <button type="button" id="resetColorsBtn" class="btn-link" disabled>还原默认配色</button>
+          </div>
+          <div class="swatch-grid" id="swatchGrid" aria-label="当前作品色板"></div>
+          <div class="export-actions">
+            <button type="button" id="downloadSvgBtn" class="btn btn-primary" disabled>下载分层 SVG</button>
+            <button type="button" id="downloadPngBtn" class="btn btn-secondary" disabled>下载 PNG</button>
+            <button type="button" id="saveDiskBtn" class="btn btn-secondary" disabled>存入 output/</button>
+          </div>
+          <p class="credit-line" id="creditLine" hidden></p>
+        </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

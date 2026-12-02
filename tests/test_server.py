@@ -1,0 +1,74 @@
+"""HTTP server API tests for StudioState and StudioHandler."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from lcvg.pipeline import CharacterVectorPipeline
+from lcvg.server import StudioState, create_handler
+
+
+def test_studio_server_status_and_showcase_lifecycle(tmp_path: Path) -> None:
+    pipe = CharacterVectorPipeline(work_dir=tmp_path / "work", output_dir=tmp_path / "out")
+    state = StudioState(pipeline=pipe)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), create_handler(state))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(f"{base}/api/status", timeout=5) as r:
+            status = json.loads(r.read().decode("utf-8"))
+        assert status["ok"] is True
+        assert status["models"]["core_ready"] is True
+        assert len(status["examples"]) >= 2
+        assert "work_cache" in status["storage"]
+
+        # Trigger showcase job
+        slug = status["examples"][-1]["slug"]
+        req = urllib.request.Request(f"{base}/api/showcase/{slug}?preset=puzzle", method="POST", data=b"")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            job = json.loads(r.read().decode("utf-8"))
+        job_id = job["job_id"]
+
+        # Poll job completion
+        deadline = time.time() + 45.0
+        final_job = None
+        while time.time() < deadline:
+            with urllib.request.urlopen(f"{base}/api/jobs/{job_id}", timeout=5) as r:
+                cur = json.loads(r.read().decode("utf-8"))
+            if cur["status"] in ("ready", "failed"):
+                final_job = cur
+                break
+            time.sleep(0.3)
+
+        assert final_job is not None and final_job["status"] == "ready", final_job
+        res = final_job["result"]
+        work_id = res["work_id"]
+
+        # Fetch rendered SVG
+        with urllib.request.urlopen(f"{base}{res['assets']['svg']}", timeout=5) as r:
+            svg_text = r.read().decode("utf-8")
+        assert "<g id=" in svg_text
+
+        # Sub-second restylize from cached perception
+        body = json.dumps({"preset": "standard", "regions": 44}).encode("utf-8")
+        req_re = urllib.request.Request(
+            f"{base}/api/restylize/{work_id}",
+            method="POST",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req_re, timeout=15) as r:
+            re_out = json.loads(r.read().decode("utf-8"))
+        assert re_out["preset"] == "standard"
+        assert re_out["stats"]["perception_cached"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
