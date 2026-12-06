@@ -3,9 +3,9 @@
 const $ = (id) => document.getElementById(id);
 
 const PRESET_DEFAULTS = {
-  standard: { label: "标准层构", regions: 48, tol: 1.15 },
-  detailed: { label: "精细折面", regions: 76, tol: 0.72 },
-  puzzle: { label: "印象谜题", regions: 22, tol: 1.85 },
+  standard: { label: "标准层构", regions: 44, tol: 1.45 },
+  detailed: { label: "精细折面", regions: 68, tol: 0.95 },
+  puzzle: { label: "印象谜题", regions: 22, tol: 2.35 },
 };
 
 let pendingFile = null;

@@ -13,7 +13,7 @@ OUTPUT_DIR = PROJECT_ROOT / "output"
 WEB_DIR = PROJECT_ROOT / "web"
 ASSETS_DIR = PROJECT_ROOT / "assets"
 
-DEFAULT_PAPER_RGB: tuple[int, int, int] = (250, 247, 240)
+DEFAULT_PAPER_RGB: tuple[int, int, int] = (250, 248, 242)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,15 +58,15 @@ class RenderConfig:
     enable_directional_folds: bool = True
     preserve_accessories: bool = True
     # Polygonal simplification (ratios of character bounding-box diagonal)
-    Polygon_main_tol_ratio: float = 0.0115
-    polygon_fine_tol_ratio: float = 0.0040
-    collinear_turn_deg: float = 11.0
-    short_edge_diag_ratio: float = 0.010
+    Polygon_main_tol_ratio: float = 0.0145
+    polygon_fine_tol_ratio: float = 0.0045
+    collinear_turn_deg: float = 17.5
+    short_edge_diag_ratio: float = 0.014
     # Palette & output
     background_rgb: tuple[int, int, int] = DEFAULT_PAPER_RGB
     transparent_background: bool = False
-    min_adjacent_delta_e: float = 5.5
-    chroma_boost: float = 1.12
+    min_adjacent_delta_e: float = 6.5
+    chroma_boost: float = 1.10
     seam_stroke_width: float = 0.35
     use_sam2: bool = True
 
@@ -91,47 +91,47 @@ PRESETS: dict[str, RenderConfig] = {
     "standard": RenderConfig(
         preset="standard",
         working_side=768,
-        l0_strength=0.042,
-        target_regions=48,
-        max_tones_per_part=3,
+        l0_strength=0.048,
+        target_regions=44,
+        max_tones_per_part=2,
         enable_directional_folds=True,
         preserve_accessories=True,
-        Polygon_main_tol_ratio=0.0115,
-        polygon_fine_tol_ratio=0.0042,
-        collinear_turn_deg=11.5,
-        short_edge_diag_ratio=0.010,
-        min_adjacent_delta_e=5.8,
-        chroma_boost=1.12,
+        Polygon_main_tol_ratio=0.0145,
+        polygon_fine_tol_ratio=0.0045,
+        collinear_turn_deg=17.5,
+        short_edge_diag_ratio=0.014,
+        min_adjacent_delta_e=6.5,
+        chroma_boost=1.10,
     ),
     "detailed": RenderConfig(
         preset="detailed",
         working_side=832,
-        l0_strength=0.028,
-        target_regions=76,
-        max_tones_per_part=4,
+        l0_strength=0.030,
+        target_regions=68,
+        max_tones_per_part=3,
         enable_directional_folds=True,
         preserve_accessories=True,
-        Polygon_main_tol_ratio=0.0072,
-        polygon_fine_tol_ratio=0.0030,
-        collinear_turn_deg=8.0,
-        short_edge_diag_ratio=0.007,
-        min_adjacent_delta_e=5.0,
+        Polygon_main_tol_ratio=0.0095,
+        polygon_fine_tol_ratio=0.0032,
+        collinear_turn_deg=12.0,
+        short_edge_diag_ratio=0.0095,
+        min_adjacent_delta_e=5.8,
         chroma_boost=1.10,
     ),
     "puzzle": RenderConfig(
         preset="puzzle",
         working_side=720,
-        l0_strength=0.072,
+        l0_strength=0.082,
         target_regions=22,
-        max_tones_per_part=2,
+        max_tones_per_part=1,
         enable_directional_folds=False,
         preserve_accessories=True,
-        Polygon_main_tol_ratio=0.0185,
-        polygon_fine_tol_ratio=0.0068,
-        collinear_turn_deg=15.0,
-        short_edge_diag_ratio=0.015,
-        min_adjacent_delta_e=6.5,
-        chroma_boost=1.16,
+        Polygon_main_tol_ratio=0.0235,
+        polygon_fine_tol_ratio=0.0075,
+        collinear_turn_deg=23.0,
+        short_edge_diag_ratio=0.020,
+        min_adjacent_delta_e=7.2,
+        chroma_boost=1.14,
     ),
 }
 

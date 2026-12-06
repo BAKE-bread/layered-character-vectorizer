@@ -68,6 +68,9 @@ def _straight_halfplane_split(
     *,
     min_child_ratio: float = 0.16,
     max_child_ratio: float = 0.46,
+    min_luma_span: float = 7.5,
+    min_iou: float = 0.46,
+    allow_flare_fallback: bool = True,
 ) -> tuple[np.ndarray | None, str]:
     ys, xs = np.nonzero(mask)
     n_px = len(xs)
@@ -78,7 +81,7 @@ def _straight_halfplane_split(
     vals = luma[ys, xs]
     q20, q80 = np.quantile(vals, [0.20, 0.80])
 
-    if (q80 - q20) >= 6.5:
+    if (q80 - q20) >= min_luma_span:
         target = vals <= np.quantile(vals, 0.34)
         best_iou = -1.0
         best_sel: np.ndarray | None = None
@@ -95,12 +98,15 @@ def _straight_halfplane_split(
                     if iou > best_iou:
                         best_iou = iou
                         best_sel = chosen
-        if best_sel is not None and best_iou >= 0.42:
+        if best_sel is not None and best_iou >= min_iou:
             sub = np.zeros_like(mask)
             sub[ys[best_sel], xs[best_sel]] = True
             sub = _largest_cc_if_clean(mask, sub)
             if sub is not None and min_child_ratio <= (sub.sum() / n_px) <= max_child_ratio:
                 return sub, "illumination_plane"
+
+    if not allow_flare_fallback:
+        return None, "no_clean_cut"
 
     center = pts.mean(axis=0)
     _, eigvecs = np.linalg.eigh(np.cov((pts - center).T))
@@ -132,6 +138,82 @@ def _straight_halfplane_split(
                     return sub, "structural_flare_plane"
 
     return None, "no_clean_cut"
+
+
+def _radial_skirt_pleats(
+    mask: np.ndarray,
+    luma: np.ndarray,
+    *,
+    num_sectors: int = 3,
+) -> list[tuple[np.ndarray, str]] | None:
+    """Cut a flaring skirt/dress hem into crisp radiating origami fan planes anchored at the waist apex."""
+    ys, xs = np.nonzero(mask)
+    n_px = len(xs)
+    if n_px < 400 or num_sectors < 2:
+        return None
+    y_min, y_max = int(ys.min()), int(ys.max())
+    h_box = max(1, y_max - y_min + 1)
+    top_band = ys <= y_min + int(0.24 * h_box)
+    bot_band = ys >= y_max - int(0.26 * h_box)
+    if top_band.sum() < 15 or bot_band.sum() < 25:
+        return None
+    w_top = float(np.ptp(xs[top_band]))
+    w_bot = float(np.ptp(xs[bot_band]))
+    # Only apply radial pleats to genuinely flaring skirt/dress silhouettes
+    if w_bot < max(16.0, 1.24 * max(1.0, w_top)):
+        return None
+
+    apex_x = float(np.median(xs[top_band]))
+    apex_y = float(y_min) - 0.42 * float(h_box)
+    angles = np.arctan2(xs.astype(np.float64) - apex_x, ys.astype(np.float64) - apex_y)
+
+    # Quantile-based equal-mass base cut angles, gently snapped to nearby luminance gradient/trough peaks
+    cut_qs = [float(i) / float(num_sectors) for i in range(1, num_sectors)]
+    cuts: list[float] = []
+    for q in cut_qs:
+        base_a = float(np.quantile(angles, q))
+        span = 0.08 * float(np.quantile(angles, 0.94) - np.quantile(angles, 0.06))
+        best_a = base_a
+        best_score = -1.0
+        for cand in np.linspace(base_a - span, base_a + span, 9):
+            left_m = (angles >= cand - span) & (angles < cand)
+            right_m = (angles >= cand) & (angles <= cand + span)
+            if left_m.sum() >= 15 and right_m.sum() >= 15:
+                diff = abs(float(np.median(luma[ys[left_m], xs[left_m]])) - float(np.median(luma[ys[right_m], xs[right_m]])))
+                if diff > best_score:
+                    best_score = diff
+                    best_a = float(cand)
+        cuts.append(best_a)
+
+    bounds = [-1e9] + sorted(cuts) + [1e9]
+    sectors: list[np.ndarray] = []
+    sector_lumas: list[float] = []
+    for i in range(len(bounds) - 1):
+        sel = (angles >= bounds[i]) & (angles < bounds[i + 1])
+        if sel.sum() < max(40, int(0.08 * n_px)):
+            return None
+        sm = np.zeros_like(mask)
+        sm[ys[sel], xs[sel]] = True
+        sectors.append(sm)
+        sector_lumas.append(float(np.median(luma[ys[sel], xs[sel]])))
+
+    # Alternate base/shadow (with optional highlight in 4-sector detailed mode) anchored to actual luma order
+    order = np.argsort(sector_lumas)
+    roles = ["base"] * len(sectors)
+    # Assign shadow to darker sectors while ensuring adjacent sectors alternate cleanly
+    if len(sectors) == 3:
+        darkest = int(order[0])
+        if darkest == 1:
+            roles = ["base", "shadow", "base"]
+        else:
+            roles = ["shadow", "base", "shadow"]
+    else:
+        for i in range(len(sectors)):
+            roles[i] = "shadow" if (i % 2 == 1) else "base"
+        brightest = int(order[-1])
+        if sector_lumas[brightest] - float(np.median(sector_lumas)) >= 5.0:
+            roles[brightest] = "highlight"
+    return list(zip(sectors, roles))
 
 
 def _point_seg_dist(xx: np.ndarray, yy: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -179,16 +261,25 @@ def _extract_ink_enclosed_basins(
     ink_mask: np.ndarray,
     subject_area: int,
     preset: str,
+    raw_lab: np.ndarray | None = None,
 ) -> list[np.ndarray]:
-    """Split a large garment/limb part along closed ink contours into substantial anatomical shapes
-    (e.g. white stockings in front of a white ruffle skirt, puff sleeves next to bodice),
+    """Split a large garment/limb part along closed ink & colored-lineart seams into substantial
+    anatomical shapes (e.g. white stockings in front of white skirt, overlapping forearm over knees),
     while ignoring narrow lace frills and tiny ornament cells!
     """
     if preset == "puzzle" or mask.sum() < max(600, int(subject_area * 0.025)):
         return [mask]
 
-    # Interior free of ink lines; bridge 1px gaps in lineart via 1-iter closing on ink
-    closed_ink = ndimage.binary_closing(ink_mask, structure=np.ones((2, 2), dtype=bool))
+    barrier = ink_mask
+    if raw_lab is not None:
+        # Thin 1-2px colored anime lineart ridge strictly as a watershed barrier (never alters colors!)
+        l_ch = raw_lab[:, :, 0].astype(np.float32)
+        closed_l = ndimage.grey_closing(l_ch, size=(5, 5))
+        thin_ridge = mask & ((closed_l - l_ch) >= 5.8) & (l_ch < 88.0)
+        barrier = ink_mask | thin_ridge
+
+    # Interior free of ink/seam lines; bridge 1px gaps via 2x2 closing
+    closed_ink = ndimage.binary_closing(barrier, structure=np.ones((2, 2), dtype=bool))
     open_space = mask & ~closed_ink
     edt = ndimage.distance_transform_edt(open_space)
 
@@ -242,6 +333,9 @@ def _partition_part_materials(
     smooth_lab: np.ndarray,
     max_tones: int,
     min_area: int,
+    *,
+    min_split_de: float = 14.5,
+    require_chroma_shift: float = 0.0,
 ) -> list[np.ndarray]:
     total = int(mask.sum())
     if max_tones <= 1 or total < min_area * 3:
@@ -261,7 +355,7 @@ def _partition_part_materials(
         best_split = None
         for idx in range(len(centers)):
             sub = samples[assign == idx]
-            if len(sub) < max(20, int(len(samples) * 0.14)):
+            if len(sub) < max(24, int(len(samples) * 0.16)):
                 continue
             _, vecs = np.linalg.eigh(np.cov(sub.T))
             proj = sub @ vecs[:, -1]
@@ -269,7 +363,8 @@ def _partition_part_materials(
             c_a = np.median(sub[proj <= lo], axis=0)
             c_b = np.median(sub[proj >= hi], axis=0)
             de = float(deltaE_ciede2000(c_a, c_b))
-            if de >= 11.5:
+            ab_diff = float(np.hypot(c_a[1] - c_b[1], c_a[2] - c_b[2]))
+            if de >= min_split_de and ab_diff >= require_chroma_shift:
                 score = de * np.sqrt(len(sub))
                 if best_split is None or score > best_split[0]:
                     best_split = (score, idx, c_a, c_b)
@@ -294,10 +389,14 @@ def _partition_part_materials(
 
     kept_masks: list[np.ndarray] = []
     occupied = np.zeros_like(mask)
-    sub_floor = max(min_area, int(round(total * 0.035)))
+    sub_floor = max(min_area, int(round(total * 0.045)))
     for cid in range(1, len(centers) + 1):
         raw_c = mask & (pixel_ids == cid)
-        opened = ndimage.binary_opening(raw_c, structure=np.ones((3, 3), dtype=bool))
+        # Stronger 5x5 closing+opening smooths organic pixel blotches into crisp graphic blocks
+        opened = ndimage.binary_opening(
+            ndimage.binary_closing(raw_c, structure=np.ones((3, 3), dtype=bool)),
+            structure=np.ones((5, 5), dtype=bool),
+        ) & mask
         cc, count = ndimage.label(opened, structure=np.ones((3, 3), dtype=np.uint8))
         if count == 0:
             continue
@@ -341,6 +440,7 @@ def build_planar_facets(
 ) -> FacetPlan:
     fg = prep.foreground
     smooth_lab = rgb2lab(prep.smooth_rgb)
+    raw_lab = rgb2lab(prep.rgb)
     luma = smooth_lab[:, :, 0]
     subject_area = max(1, int(fg.sum()))
     min_region_px = max(
@@ -395,13 +495,40 @@ def build_planar_facets(
             register(pmask, pid, lid, lkey, "shadow")
             continue
 
-        # 3. Bare skin limbs/shoulders & hands: unified graphic plane (never blotchy multi-cluster camouflage)
+        # 3. Bare skin limbs/shoulders & hands: separate overlapping arms/knees/thighs along ink seams
+        #    so pose reads cleanly with cast-shadow separation, without ever doing blotchy skin clustering!
         if lkey == "limbs_skin":
-            if cfg.enable_directional_folds and parea >= subject_area * 0.045:
-                child, mode = _straight_halfplane_split(pmask, luma, min_child_ratio=0.18, max_child_ratio=0.42)
+            limb_basins = (
+                _extract_ink_enclosed_basins(pmask, prep.ink_mask, subject_area, cfg.preset, raw_lab=raw_lab)
+                if (cfg.preset != "puzzle" and parea >= subject_area * 0.030)
+                else [pmask]
+            )
+            if len(limb_basins) >= 2:
+                ink_basins_kept += len(limb_basins)
+                basin_lumas = [float(np.median(luma[lb])) for lb in limb_basins]
+                brightest_l = max(basin_lumas)
+                # Ensure overlapping limbs assign `shadow` to recessed/darker limbs
+                for lb_idx, lb in enumerate(limb_basins):
+                    eff_pid = next_part_uid
+                    next_part_uid += 1
+                    bl = basin_lumas[lb_idx]
+                    skin_role = "shadow" if (bl < brightest_l - 3.2 or bl < sem.face_skin_lab[0] - 8.0) else "base"
+                    register(lb, eff_pid, lid, lkey, skin_role, ink_enclosed=True)
+                continue
+
+            if cfg.enable_directional_folds and parea >= subject_area * 0.048:
+                child, mode = _straight_halfplane_split(
+                    pmask,
+                    luma,
+                    min_child_ratio=0.18,
+                    max_child_ratio=0.40,
+                    min_luma_span=8.5,
+                    min_iou=0.50,
+                    allow_flare_fallback=False,
+                )
                 if child is not None and mode == "illumination_plane":
                     rem = pmask & ~child
-                    if float(np.median(luma[child])) < float(np.median(luma[rem])) - 5.5:
+                    if float(np.median(luma[child])) < float(np.median(luma[rem])) - 6.0:
                         register(rem, pid, lid, lkey, "base")
                         register(child, pid, lid, lkey, "shadow")
                         fold_cuts += 1
@@ -413,10 +540,10 @@ def build_planar_facets(
 
         # 4. Accessories stay crisp & compact (eyewear frames remain a single unified rim shape)
         if lkey == "accessories":
-            if pkind == "eyewear":
+            if pkind == "eyewear" or cfg.preset == "puzzle":
                 register(pmask, pid, lid, lkey, "accent")
                 continue
-            tones = _partition_part_materials(pmask, smooth_lab, min(2, cfg.max_tones_per_part), max(14, min_region_px // 2))
+            tones = _partition_part_materials(pmask, smooth_lab, min(2, cfg.max_tones_per_part), max(16, min_region_px // 2), min_split_de=16.0)
             for idx, tm in enumerate(tones):
                 register(tm, pid, lid, lkey, "accent" if idx == 0 else "shadow")
             continue
@@ -424,7 +551,7 @@ def build_planar_facets(
         # 5. Garments, Legwear, and Hair: first split along major closed ink-contour basins
         # (preserving white stockings over white petticoat, puff sleeves next to bodice, etc.)!
         if lkey in ("torso_upper", "lower_garment", "legwear_footwear"):
-            basins = _extract_ink_enclosed_basins(pmask, prep.ink_mask, subject_area, cfg.preset)
+            basins = _extract_ink_enclosed_basins(pmask, prep.ink_mask, subject_area, cfg.preset, raw_lab=raw_lab)
         else:
             basins = [pmask]
 
@@ -433,14 +560,22 @@ def build_planar_facets(
             ink_basins_kept += len(basins)
 
         for basin in basins:
-            # Give each ink-separated anatomical basin its own part_id so RAG contrast solver
-            # separates touching same-color basins (e.g. white stocking in front of white skirt)!
             eff_pid = next_part_uid if has_ink_split else pid
             if has_ink_split:
                 next_part_uid += 1
 
-            sub_tones = max(1, cfg.max_tones_per_part - (1 if has_ink_split else 0))
-            sub_blocks = _partition_part_materials(basin, smooth_lab, sub_tones, min_region_px)
+            is_hair = lkey in ("front_hair", "back_hair")
+            # For hair, only cluster if there is a genuine multi-color hue transition (e.g. ombre hair),
+            # NEVER turning dark hair specular glare into a giant flat grey blob!
+            sub_tones = 1 if (cfg.preset == "puzzle") else max(1, cfg.max_tones_per_part - (1 if has_ink_split else 0))
+            sub_blocks = _partition_part_materials(
+                basin,
+                smooth_lab,
+                sub_tones,
+                min_region_px,
+                min_split_de=19.0 if is_hair else 15.0,
+                require_chroma_shift=11.0 if is_hair else 0.0,
+            )
             block_lumas = [float(np.median(luma[bm])) for bm in sub_blocks]
             main_b_idx = int(np.argmax([bm.sum() for bm in sub_blocks]))
             main_l = block_lumas[main_b_idx]
@@ -448,14 +583,24 @@ def build_planar_facets(
             for b_idx, bm in enumerate(sub_blocks):
                 barea = int(bm.sum())
                 bl = block_lumas[b_idx]
-                default_role = "base"
+                default_role = "shadow" if lkey == "back_hair" else "base"
                 if len(sub_blocks) > 1 and b_idx != main_b_idx:
-                    if bl < main_l - 5.5:
+                    if bl < main_l - 6.0:
                         default_role = "shadow"
-                    elif bl > main_l + 5.5:
+                    elif bl > main_l + 6.5 and main_l >= 38.0:
                         default_role = "highlight"
 
-                if cfg.enable_directional_folds and barea >= subject_area * 0.035 and len(sub_blocks) <= 2:
+                if cfg.enable_directional_folds and barea >= subject_area * 0.038 and len(sub_blocks) <= 2:
+                    # 5a. Flaring skirts & lower hems -> crisp apex-anchored radial origami pleats!
+                    if lkey == "lower_garment" and barea >= subject_area * 0.042:
+                        pleats = _radial_skirt_pleats(bm, luma, num_sectors=4 if cfg.preset == "detailed" else 3)
+                        if pleats is not None:
+                            for pm_s, r_s in pleats:
+                                register(pm_s, eff_pid, lid, lkey, r_s, ink_enclosed=has_ink_split)
+                            fold_cuts += len(pleats) - 1
+                            continue
+
+                    # 5b. Pose-guided sleeve separation on large dark coats/robes
                     if lkey == "torso_upper" and not has_ink_split:
                         sleeve = _pose_sleeve_cut_on_coat(bm, sem.pose_keypoints)
                         if sleeve is not None:
@@ -465,11 +610,23 @@ def build_planar_facets(
                             fold_cuts += 1
                             continue
 
-                    child, _ = _straight_halfplane_split(bm, luma)
+                    # 5c. Illumination / flare straight-edge fold cuts (never blindly slash dark hair crowns!)
+                    allow_flare = lkey in ("lower_garment", "torso_upper")
+                    child, _ = _straight_halfplane_split(
+                        bm,
+                        luma,
+                        min_luma_span=12.0 if is_hair else 7.8,
+                        min_iou=0.55 if is_hair else 0.47,
+                        allow_flare_fallback=allow_flare,
+                    )
                     if child is not None:
                         rem = bm & ~child
                         cl, rl = float(np.median(luma[child])), float(np.median(luma[rem]))
-                        child_role = "shadow" if cl <= rl else "highlight"
+                        # Guard dark/mid-dark hair (e.g. charcoal bobs): never fabricate a grey half-head slash!
+                        if is_hair and min(cl, rl) < 46.0:
+                            register(bm, eff_pid, lid, lkey, default_role, ink_enclosed=has_ink_split)
+                            continue
+                        child_role = "shadow" if cl <= rl else ("highlight" if rl >= 45.0 else "shadow")
                         register(rem, eff_pid, lid, lkey, default_role, ink_enclosed=has_ink_split)
                         register(child, eff_pid, lid, lkey, child_role, ink_enclosed=has_ink_split)
                         fold_cuts += 1

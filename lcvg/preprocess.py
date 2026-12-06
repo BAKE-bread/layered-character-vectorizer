@@ -135,11 +135,35 @@ def isolate_character_foreground(
             if not raw_fg.any() or (flat_non_bg & semantic_support & ~raw_fg).sum() > max(60, 0.04 * max(1, raw_fg.sum())):
                 rescued = flat_non_bg & (ndimage.binary_dilation(raw_fg | semantic_support, iterations=6))
                 raw_fg = raw_fg | rescued
-                meta["flat_bg_rescued_px"] = int((rescued & ~ (prob >= 0.46)).sum())
+                meta["flat_bg_rescued_px"] = int((rescued & ~(prob >= 0.46)).sum())
+            # Strip exterior border-connected flat background halo that AnimeSeg mistakenly bridges across
+            # raised arms, pigtails, and legs
+            ext_flat_leak = raw_fg & ~flat_non_bg & (prob < 0.94)
+            if ext_flat_leak.any():
+                raw_fg = raw_fg & ~ext_flat_leak
+                meta["pruned_flat_bg_px"] = int(ext_flat_leak.sum())
         if not raw_fg.any():
             clothes_p, _ = hub.predict_clothes_probs(work_im)
             raw_fg = (1.0 - clothes_p[0]) >= 0.55
             meta["source"] = "segformer_fallback"
+        else:
+            # Semantic scene-prop pruning: when AnimeSeg spans >=3 canvas borders or >52% of frame
+            # (e.g. character seated on a sofa/swim-ring), prune peripheral background furniture lobes
+            # that have near-zero human/clothing/face parser probability.
+            borders_touched = int(raw_fg[0, :].any()) + int(raw_fg[-1, :].any()) + int(raw_fg[:, 0].any()) + int(raw_fg[:, -1].any())
+            fg_ratio = float(raw_fg.sum()) / float(max(1, h * w))
+            if (borders_touched >= 3 and fg_ratio > 0.38) or fg_ratio > 0.54:
+                clothes_p, _ = hub.predict_clothes_probs(work_im)
+                unet_p = hub.predict_anime_face_probs(work_im)
+                semantic_char = ((1.0 - clothes_p[0]) >= 0.38) | ((1.0 - unet_p[0]) >= 0.35)
+                if semantic_char.sum() >= max(200, int(0.28 * raw_fg.sum())):
+                    # Keep semantic character + tightly attached hair/ear/prop margin, drop distant sofa/water lobes
+                    margin_px = max(14, int(round(max(h, w) * 0.042)))
+                    char_reach = ndimage.binary_dilation(semantic_char, iterations=margin_px)
+                    strong_bg_prop = raw_fg & ~char_reach & (clothes_p[0] >= 0.72) & (unet_p[0] >= 0.72)
+                    if strong_bg_prop.any():
+                        raw_fg = raw_fg & ~strong_bg_prop
+                        meta["pruned_scene_prop_px"] = int(strong_bg_prop.sum())
 
     # Morphological cleanup of single-pixel burrs without sealing genuine arm/leg cutouts
     raw_fg = ndimage.binary_closing(raw_fg, structure=np.ones((3, 3), dtype=bool))
@@ -230,7 +254,9 @@ def erase_ink_lines(rgb: np.ndarray, foreground: np.ndarray, strength: float = 1
     luma = lab[:, :, 0]
     chroma = np.hypot(lab[:, :, 1], lab[:, :, 2])
 
-    radius = max(2, min(6, int(round(max(h, w) * 0.0065))))
+    # Strictly thin kernel (radius 2-3 px) so lineart inpainting erases 1-4px strokes ONLY,
+    # NEVER erasing thin dark hair locks/pigtails or narrow colored trims!
+    radius = max(2, min(3, int(round(max(h, w) * 0.0038))))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1, radius * 2 + 1))
     # Pad outside foreground with median foreground luma so silhouette edges don't trigger false ink against white paper
     fg_median_l = float(np.median(luma[foreground])) if foreground.any() else 70.0
@@ -238,13 +264,13 @@ def erase_ink_lines(rgb: np.ndarray, foreground: np.ndarray, strength: float = 1
     closed_l = cv2.morphologyEx(work_l, cv2.MORPH_CLOSE, kernel)
     dip = closed_l - work_l
 
-    thresh = 10.5 / max(0.35, float(strength))
-    # Thin dark strokes: strong local dip in L*, low-to-moderate chroma, and not broad dark regions
-    ink = foreground & (dip >= thresh) & (luma < 68.0) & (chroma < 42.0)
-    # Also catch dark silhouette outline strokes right on the outer rim of pale/mid-tone parts
+    thresh = 11.2 / max(0.35, float(strength))
+    # 1. Thin dark lineart strokes (low-to-moderate chroma)
+    ink = foreground & (dip >= thresh) & (luma < 64.0) & (chroma < 40.0)
+    # 2. Dark silhouette outline strokes right on the outer rim of pale/mid-tone parts
     inner_fg = ndimage.binary_erosion(foreground, iterations=max(2, radius))
     eroded_fill_l = cv2.dilate(np.where(inner_fg, work_l, 0.0), kernel)
-    rim_ink = foreground & ~inner_fg & (eroded_fill_l - work_l >= thresh * 1.15) & (luma < 52.0) & (chroma < 32.0)
+    rim_ink = foreground & ~inner_fg & (eroded_fill_l - work_l >= thresh * 1.15) & (luma < 50.0) & (chroma < 32.0)
     ink = ink | rim_ink
 
     # Slight dilation ensures antialiased lineart halos are also replaced from pure interior fills

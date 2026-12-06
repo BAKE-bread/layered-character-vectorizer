@@ -27,7 +27,7 @@ from lcvg.preprocess import PreprocessedInput, erase_ink_lines, l0_structure_smo
 from lcvg.semantics import SemanticParse, parse_character_semantics
 from lcvg.svg_export import export_layered_svg, render_coverage_png
 
-CACHE_SCHEMA_VERSION = "lcvg-cache-v7"
+CACHE_SCHEMA_VERSION = "lcvg-cache-v11"
 
 
 @dataclass(frozen=True, slots=True)

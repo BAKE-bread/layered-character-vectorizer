@@ -293,8 +293,12 @@ def _collapse_degree2_vertices(
         turn = abs(degrees(atan2(v1[0] * v2[1] - v1[1] * v2[0], v1[0] * v2[0] + v1[1] * v2[1])))
         tri_area = 0.5 * abs((a[0] - pt[0]) * (b[1] - pt[1]) - (a[1] - pt[1]) * (b[0] - pt[0]))
 
-        is_near_collinear = turn <= collinear_turn_deg and tri_area <= max_tri_area_px * 1.8
-        is_short_wedge = min(len_a, len_b) <= short_edge_px and tri_area <= max_tri_area_px
+        # Lock acute sculptural corners (sharp V-bang tips, hair points, bow corners, skirt tips)!
+        if turn >= 54.0 and min(len_a, len_b) >= max(3.5, 0.35 * short_edge_px):
+            continue
+
+        is_near_collinear = turn <= collinear_turn_deg and tri_area <= max_tri_area_px * 2.4
+        is_short_wedge = min(len_a, len_b) <= short_edge_px and turn < 50.0 and tri_area <= max_tri_area_px * 1.4
         if is_near_collinear or is_short_wedge:
             candidates.append((tri_area, pt, a, b))
 
@@ -364,8 +368,8 @@ def polygonize_facets(
     char_diag = float(hypot(max(1, x1 - x0), max(1, y1 - y0)))
 
     tol_fine = max(2.2, round(char_diag * cfg.polygon_fine_tol_ratio, 2))
-    tol_main = max(tol_fine + 1.2, round(char_diag * cfg.polygon_main_tol_ratio, 2))
-    tol_silhouette = max(tol_fine, round(0.62 * tol_main, 2))
+    tol_main = max(tol_fine + 1.5, round(char_diag * cfg.polygon_main_tol_ratio, 2))
+    tol_silhouette = max(tol_fine, round(0.76 * tol_main, 2))
 
     # Step 1: Global synchronous silhouette + interior polygonalization (eliminates all pixel staircases!)
     geoms_0 = raw_cov.to_shapely(densify_grid=True)
@@ -439,14 +443,19 @@ def polygonize_facets(
     }
     cov = PlanarCoverage(raw_cov.width, raw_cov.height, rings_map, is_simplified=True)
 
-    # Step 3: Collapse staircase short wedges & near-collinear degree-2 vertices into long straight edges
+    # Step 3: Multi-pass corner-locked degree-2 straightening into long sculptural origami chords
     fg_area = float(np.count_nonzero(region_map > 0))
-    cov = _collapse_degree2_vertices(
-        cov,
-        collinear_turn_deg=cfg.collinear_turn_deg,
-        short_edge_px=char_diag * cfg.short_edge_diag_ratio,
-        max_tri_area_px=max(12.0, fg_area * 0.0009),
-    )
+    for _ in range(4):
+        prev_verts = sum(len(r) for rings in cov.rings_by_label.values() for r in rings)
+        cov = _collapse_degree2_vertices(
+            cov,
+            collinear_turn_deg=cfg.collinear_turn_deg,
+            short_edge_px=char_diag * cfg.short_edge_diag_ratio,
+            max_tri_area_px=max(14.0, fg_area * 0.0012),
+        )
+        new_verts = sum(len(r) for rings in cov.rings_by_label.values() for r in rings)
+        if new_verts >= prev_verts:
+            break
 
     # Compute clean geometry statistics on foreground polygons
     fg_cov = PlanarCoverage(cov.width, cov.height, {k: v for k, v in cov.rings_by_label.items() if k > 0}, is_simplified=True)
