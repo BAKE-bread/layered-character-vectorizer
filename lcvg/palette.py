@@ -240,32 +240,7 @@ def assign_graphic_palette(
 
         garment_rids.append(rid)
 
-    # 2b. Cavity Shadow Harmonization:
-    # Detect enclosed muddy under-skirt / inter-leg shadow quads (e.g. ambient occlusion between legs)
-    # and snap them to skin_shadow or enclosing garment shadow instead of inventing an alien brown color!
-    harmonized_cavity: set[int] = set()
-    for rid in list(garment_rids):
-        rec = records[rid]
-        lab = raw_labs[rid]
-        if rec.area > int(prep.foreground.sum() * 0.08):
-            continue
-        nbrs = adj.get(rid, {})
-        if not nbrs:
-            continue
-        total_border = max(1, sum(nbrs.values()))
-        bright_skin_border = sum(
-            c for nb, c in nbrs.items()
-            if nb in records and (records[nb].layer_key in ("limbs_skin", "legwear_footwear") or region_family.get(nb) == "white")
-        )
-        # Enclosed between legs/white stockings/skirt with warm-brownish shadow hue
-        ab_dist_skin = float(np.hypot(lab[1] - skin_base[1], lab[2] - skin_base[2]))
-        if bright_skin_border / total_border >= 0.65 and lab[0] < skin_base[0] - 8.0 and ab_dist_skin < 24.0 and lab[1] > 2.0 and lab[2] > 5.0:
-            region_family[rid] = "skin"
-            region_rung[rid] = "shadow"
-            harmonized_cavity.add(rid)
-    garment_rids = [r for r in garment_rids if r not in harmonized_cavity]
-
-    # 2c. Hair Family Discovery (1 dominant hair family, or 2 ONLY for genuine chromatic multi-tone hair)
+    # 2b. Hair Family Discovery (1 dominant hair family, or 2 ONLY for genuine chromatic multi-tone hair)
     if hair_rids:
         hair_clusters: list[list[int]] = []
         hair_centers: list[np.ndarray] = []
@@ -309,7 +284,7 @@ def assign_graphic_palette(
                 else:
                     region_rung[rid] = "base"
 
-    # 2d. Garment & Accent Material Families via Area-Weighted Greedy Lab Medoids
+    # 2c. Garment Material Families via Area-Weighted Greedy Lab Medoids
     merge_de_garment = 17.5 if cfg.preset == "puzzle" else (12.5 if cfg.preset == "detailed" else 14.2)
     max_garment_fams = 4 if cfg.preset == "puzzle" else (8 if cfg.preset == "detailed" else 6)
 
@@ -356,7 +331,7 @@ def assign_graphic_palette(
             else:
                 region_rung[rid] = "base"
 
-    # 2e. Iconic Accent Families (preserve crisp signature colors of bows, glasses, ties, props)
+    # 2d. Iconic Accent Families (preserve crisp signature colors of bows, glasses, ties, props)
     accent_clusters: list[list[int]] = []
     accent_centers: list[np.ndarray] = []
     max_accent_fams = 3 if cfg.preset == "puzzle" else 4
@@ -446,7 +421,6 @@ def assign_graphic_palette(
             "unique_colors": unique_swatches,
             "material_families": len(ladders),
             "contrast_adjusted_pairs": adjusted_pairs,
-            "cavity_harmonized": len(harmonized_cavity),
         },
     )
 

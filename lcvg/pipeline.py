@@ -1,5 +1,4 @@
-"""End-to-end orchestrator with persistent perception cache (`work/<sha256>/`)
-and sub-second style/preset re-rendering (`restylize`).
+"""End-to-end orchestrator with a shared perception cache and preset synthesis.
 
 Input files are strictly read-only. Outputs are written to explicit output paths
 without modifying source assets or leaving temporary directories behind.
@@ -11,23 +10,38 @@ import hashlib
 import io
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
+from zipfile import BadZipFile
 
 import numpy as np
 from PIL import Image
 
-from lcvg.config import LAYER_SPECS, OUTPUT_DIR, WORK_DIR, RenderConfig, resolve_config
+from lcvg.config import (
+    LAYER_SPECS,
+    OUTPUT_DIR,
+    PERCEPTION_L0_STRENGTH,
+    WORK_DIR,
+    RenderConfig,
+    resolve_config,
+)
 from lcvg.facets import build_planar_facets
 from lcvg.geometry import polygonize_facets
 from lcvg.models import GLOBAL_HUB, ModelHub
 from lcvg.palette import assign_graphic_palette
-from lcvg.preprocess import PreprocessedInput, erase_ink_lines, l0_structure_smooth, preprocess_image
+from lcvg.preprocess import PreprocessedInput, l0_structure_smooth, preprocess_image
 from lcvg.semantics import SemanticParse, parse_character_semantics
 from lcvg.svg_export import export_layered_svg, render_coverage_png
 
-CACHE_SCHEMA_VERSION = "lcvg-cache-v11"
+CACHE_SCHEMA_VERSION = "v12"
+
+
+def _publish_cache_file(path: Path, data: bytes) -> None:
+    pending = path.with_name(f".{path.name}.{uuid4().hex}.pending")
+    pending.write_bytes(data)
+    pending.replace(path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,9 +115,13 @@ class CharacterVectorPipeline:
     def _cache_folder(self, work_id: str) -> Path:
         return self.work_dir / work_id
 
+    def _perception_cache_path(self, work_id: str, cfg: RenderConfig) -> Path:
+        profile = (cfg.working_side, cfg.ink_removal_strength, cfg.preserve_accessories, cfg.use_sam2)
+        signature = hashlib.sha256(json.dumps(profile).encode("ascii")).hexdigest()[:16]
+        return self._cache_folder(work_id) / f"perception-{CACHE_SCHEMA_VERSION}-{signature}.npz"
+
     def has_perception_cache(self, work_id: str) -> bool:
-        folder = self._cache_folder(work_id)
-        return (folder / "perception.npz").is_file() and (folder / "perception.json").is_file()
+        return self._perception_cache_path(work_id, resolve_config()).is_file()
 
     def _save_perception_cache(
         self,
@@ -112,32 +130,17 @@ class CharacterVectorPipeline:
         ext: str,
         prep: PreprocessedInput,
         sem: SemanticParse,
+        cfg: RenderConfig,
     ) -> None:
-        folder = self._cache_folder(work_id)
+        cache_path = self._perception_cache_path(work_id, cfg)
+        folder = cache_path.parent
         folder.mkdir(parents=True, exist_ok=True)
         if raw_bytes is not None:
             src_file = folder / f"source.{ext}"
             if not src_file.is_file():
-                src_file.write_bytes(raw_bytes)
+                _publish_cache_file(src_file, raw_bytes)
 
-        pose_arr = sem.pose_keypoints if sem.pose_keypoints is not None else np.empty((0, 3), dtype=np.float32)
-        np.savez_compressed(
-            folder / "perception.npz",
-            rgb=prep.rgb,
-            ink_free_rgb=prep.ink_free_rgb,
-            smooth_rgb=prep.smooth_rgb,
-            foreground=prep.foreground,
-            ink_mask=prep.ink_mask,
-            layer_map=sem.layer_map,
-            part_instances=sem.part_instances,
-            face_mask=sem.face_mask,
-            face_skin_lab=sem.face_skin_lab,
-            pose_keypoints=pose_arr,
-        )
         meta = {
-            "schema": CACHE_SCHEMA_VERSION,
-            "work_id": work_id,
-            "source_ext": ext,
             "source_size": list(prep.source_size),
             "working_size": list(prep.working_size),
             "bbox": list(prep.bbox),
@@ -147,55 +150,54 @@ class CharacterVectorPipeline:
             "preprocess_meta": prep.metadata,
             "semantic_meta": sem.metadata,
         }
-        (folder / "perception.json").write_text(
-            json.dumps(meta, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        pose_arr = sem.pose_keypoints if sem.pose_keypoints is not None else np.empty((0, 3), dtype=np.float32)
+        with io.BytesIO() as buffer:
+            np.savez_compressed(
+                buffer,
+                metadata=json.dumps(meta, ensure_ascii=False),
+                rgb=prep.rgb,
+                ink_free_rgb=prep.ink_free_rgb,
+                smooth_rgb=prep.smooth_rgb,
+                foreground=prep.foreground,
+                ink_mask=prep.ink_mask,
+                layer_map=sem.layer_map,
+                part_instances=sem.part_instances,
+                face_mask=sem.face_mask,
+                face_skin_lab=sem.face_skin_lab,
+                pose_keypoints=pose_arr,
+            )
+            _publish_cache_file(cache_path, buffer.getvalue())
 
     def _load_perception_cache(self, work_id: str, cfg: RenderConfig) -> tuple[PreprocessedInput, SemanticParse] | None:
-        folder = self._cache_folder(work_id)
-        meta_file = folder / "perception.json"
-        npz_file = folder / "perception.npz"
-        if not meta_file.is_file() or not npz_file.is_file():
+        try:
+            data = self._perception_cache_path(work_id, cfg).read_bytes()
+            with np.load(io.BytesIO(data), allow_pickle=False) as pack:
+                meta = json.loads(pack["metadata"].item())
+                pose = pack["pose_keypoints"]
+                prep = PreprocessedInput(
+                    source_size=tuple(meta["source_size"]),
+                    working_size=tuple(meta["working_size"]),
+                    rgb=pack["rgb"],
+                    ink_free_rgb=pack["ink_free_rgb"],
+                    smooth_rgb=pack["smooth_rgb"],
+                    foreground=pack["foreground"],
+                    ink_mask=pack["ink_mask"],
+                    bbox=tuple(meta["bbox"]),
+                    metadata=meta["preprocess_meta"],
+                )
+                sem = SemanticParse(
+                    layer_map=pack["layer_map"],
+                    part_instances=pack["part_instances"],
+                    part_layer={int(k): int(v) for k, v in meta["part_layer"].items()},
+                    part_kind={int(k): str(v) for k, v in meta["part_kind"].items()},
+                    face_mask=pack["face_mask"],
+                    face_skin_lab=pack["face_skin_lab"],
+                    pose_keypoints=pose if pose.size > 0 else None,
+                    head_box=tuple(meta["head_box"]),
+                    metadata=meta["semantic_meta"],
+                )
+        except (OSError, ValueError, KeyError, BadZipFile):
             return None
-        meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        if meta.get("schema") != CACHE_SCHEMA_VERSION:
-            return None
-        with np.load(npz_file, allow_pickle=False) as pack:
-            rgb = pack["rgb"]
-            ink_free = pack["ink_free_rgb"]
-            fg = pack["foreground"].astype(bool)
-            ink_mask = pack["ink_mask"].astype(bool)
-            # Re-run fast L0 smoothing if preset l0_strength differs noticeably from standard
-            if abs(cfg.l0_strength - 0.042) > 0.008:
-                smooth = l0_structure_smooth(ink_free, fg, strength=cfg.l0_strength)
-            else:
-                smooth = pack["smooth_rgb"]
-            pose_raw = pack["pose_keypoints"]
-            pose = pose_raw if pose_raw.size > 0 else None
-
-            prep = PreprocessedInput(
-                source_size=(int(meta["source_size"][0]), int(meta["source_size"][1])),
-                working_size=(int(meta["working_size"][0]), int(meta["working_size"][1])),
-                rgb=rgb,
-                ink_free_rgb=ink_free,
-                smooth_rgb=smooth,
-                foreground=fg,
-                ink_mask=ink_mask,
-                bbox=tuple(int(v) for v in meta["bbox"]),  # type: ignore[arg-type]
-                metadata=dict(meta["preprocess_meta"]),
-            )
-            sem = SemanticParse(
-                layer_map=pack["layer_map"],
-                part_instances=pack["part_instances"],
-                part_layer={int(k): int(v) for k, v in meta["part_layer"].items()},
-                part_kind={int(k): str(v) for k, v in meta["part_kind"].items()},
-                face_mask=pack["face_mask"].astype(bool),
-                face_skin_lab=pack["face_skin_lab"],
-                pose_keypoints=pose,
-                head_box=tuple(int(v) for v in meta["head_box"]),  # type: ignore[arg-type]
-                metadata=dict(meta["semantic_meta"]),
-            )
         return prep, sem
 
     def run_bytes(
@@ -251,6 +253,7 @@ class CharacterVectorPipeline:
         *,
         progress_cb: Callable[[str], None] | None = None,
     ) -> RenderResult:
+        t0 = time.perf_counter()
         cached = self._load_perception_cache(work_id, config)
         if cached is None:
             # Fallback to stored source image if present
@@ -260,7 +263,6 @@ class CharacterVectorPipeline:
                 raise FileNotFoundError(f"未找到作品缓存 {work_id}，请重新上传原图。")
             return self.run_file(sources[0], config, use_cache=True, progress_cb=progress_cb)
         prep, sem = cached
-        t0 = time.perf_counter()
         return self._synthesize_from_perception(work_id, prep, sem, config, t0, cache_hit=True, progress_cb=progress_cb)
 
     def _execute(
@@ -287,7 +289,7 @@ class CharacterVectorPipeline:
             image,
             self.hub,
             working_side=cfg.working_side,
-            l0_strength=cfg.l0_strength,
+            l0_strength=PERCEPTION_L0_STRENGTH,
             ink_removal_strength=cfg.ink_removal_strength,
             user_mask=user_mask,
         )
@@ -302,7 +304,7 @@ class CharacterVectorPipeline:
         )
 
         if use_cache:
-            self._save_perception_cache(work_id, raw_bytes, ext, prep, sem)
+            self._save_perception_cache(work_id, raw_bytes, ext, prep, sem, cfg)
 
         return self._synthesize_from_perception(work_id, prep, sem, cfg, t0, cache_hit=False, progress_cb=progress_cb)
 
@@ -320,6 +322,11 @@ class CharacterVectorPipeline:
         t_geom_start = time.perf_counter()
         if progress_cb:
             progress_cb("正在构造部件切面与直边多边形网格…")
+        if cfg.l0_strength != PERCEPTION_L0_STRENGTH:
+            prep = replace(
+                prep,
+                smooth_rgb=l0_structure_smooth(prep.ink_free_rgb, prep.foreground, strength=cfg.l0_strength),
+            )
         facet_plan = build_planar_facets(prep, sem, cfg)
         work_cov, geom_stats = polygonize_facets(
             facet_plan.region_map,
@@ -401,6 +408,7 @@ class CharacterVectorPipeline:
             "elapsed_seconds": elapsed_total,
             "synthesis_seconds": elapsed_synth,
             "perception_cached": cache_hit,
+            "render_config": cfg.to_dict(),
             **prep.metadata,
             **sem.metadata,
             **facet_plan.metadata,
@@ -436,5 +444,5 @@ class CharacterVectorPipeline:
         return {
             "work_cache": _dir_stats(self.work_dir),
             "outputs": _dir_stats(self.output_dir),
-            "cached_characters": sum(1 for p in self.work_dir.glob("*/perception.json")),
+            "cached_characters": len({p.parent for p in self.work_dir.glob(f"*/perception-{CACHE_SCHEMA_VERSION}-*.npz")}),
         }

@@ -14,6 +14,7 @@ WEB_DIR = PROJECT_ROOT / "web"
 ASSETS_DIR = PROJECT_ROOT / "assets"
 
 DEFAULT_PAPER_RGB: tuple[int, int, int] = (250, 248, 242)
+PERCEPTION_L0_STRENGTH = 0.048
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +91,7 @@ class RenderConfig:
 PRESETS: dict[str, RenderConfig] = {
     "standard": RenderConfig(
         preset="standard",
-        working_side=768,
-        l0_strength=0.048,
+        l0_strength=PERCEPTION_L0_STRENGTH,
         target_regions=44,
         max_tones_per_part=2,
         enable_directional_folds=True,
@@ -105,7 +105,6 @@ PRESETS: dict[str, RenderConfig] = {
     ),
     "detailed": RenderConfig(
         preset="detailed",
-        working_side=832,
         l0_strength=0.030,
         target_regions=68,
         max_tones_per_part=3,
@@ -120,10 +119,9 @@ PRESETS: dict[str, RenderConfig] = {
     ),
     "puzzle": RenderConfig(
         preset="puzzle",
-        working_side=720,
         l0_strength=0.082,
         target_regions=22,
-        max_tones_per_part=1,
+        max_tones_per_part=2,
         enable_directional_folds=False,
         preserve_accessories=True,
         Polygon_main_tol_ratio=0.0235,

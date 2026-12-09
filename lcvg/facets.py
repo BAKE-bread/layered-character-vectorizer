@@ -336,6 +336,7 @@ def _partition_part_materials(
     *,
     min_split_de: float = 14.5,
     require_chroma_shift: float = 0.0,
+    major_materials_only: bool = False,
 ) -> list[np.ndarray]:
     total = int(mask.sum())
     if max_tones <= 1 or total < min_area * 3:
@@ -364,6 +365,10 @@ def _partition_part_materials(
             c_b = np.median(sub[proj >= hi], axis=0)
             de = float(deltaE_ciede2000(c_a, c_b))
             ab_diff = float(np.hypot(c_a[1] - c_b[1], c_a[2] - c_b[2]))
+            if major_materials_only and abs(c_a[0] - c_b[0]) < 2 * min_split_de:
+                chromatic_de = float(deltaE_ciede2000([50.0, *c_a[1:]], [50.0, *c_b[1:]]))
+                if chromatic_de < min_split_de:
+                    continue
             if de >= min_split_de and ab_diff >= require_chroma_shift:
                 score = de * np.sqrt(len(sub))
                 if best_split is None or score > best_split[0]:
@@ -402,6 +407,8 @@ def _partition_part_materials(
             continue
         sizes = np.bincount(cc.ravel())
         valid_ids = [i for i in range(1, count + 1) if sizes[i] >= sub_floor]
+        if major_materials_only and valid_ids:
+            valid_ids = [max(valid_ids, key=lambda i: sizes[i])]
         raw_cc, raw_count = ndimage.label(raw_c)
         if raw_count >= 7 and sum(sizes[i] for i in valid_ids) < 0.32 * total:
             continue
@@ -441,6 +448,8 @@ def build_planar_facets(
     fg = prep.foreground
     smooth_lab = rgb2lab(prep.smooth_rgb)
     raw_lab = rgb2lab(prep.rgb)
+    puzzle = cfg.preset == "puzzle"
+    material_lab = rgb2lab(prep.ink_free_rgb) if puzzle else smooth_lab
     luma = smooth_lab[:, :, 0]
     subject_area = max(1, int(fg.sum()))
     min_region_px = max(
@@ -567,14 +576,19 @@ def build_planar_facets(
             is_hair = lkey in ("front_hair", "back_hair")
             # For hair, only cluster if there is a genuine multi-color hue transition (e.g. ombre hair),
             # NEVER turning dark hair specular glare into a giant flat grey blob!
-            sub_tones = 1 if (cfg.preset == "puzzle") else max(1, cfg.max_tones_per_part - (1 if has_ink_split else 0))
+            # Puzzle gives a broad garment material its own base plane when the source supports it.
+            if puzzle:
+                sub_tones = 1 if is_hair else min(2, cfg.max_tones_per_part)
+            else:
+                sub_tones = max(1, cfg.max_tones_per_part - int(has_ink_split))
             sub_blocks = _partition_part_materials(
                 basin,
-                smooth_lab,
+                material_lab,
                 sub_tones,
                 min_region_px,
                 min_split_de=19.0 if is_hair else 15.0,
                 require_chroma_shift=11.0 if is_hair else 0.0,
+                major_materials_only=puzzle,
             )
             block_lumas = [float(np.median(luma[bm])) for bm in sub_blocks]
             main_b_idx = int(np.argmax([bm.sum() for bm in sub_blocks]))
@@ -584,7 +598,7 @@ def build_planar_facets(
                 barea = int(bm.sum())
                 bl = block_lumas[b_idx]
                 default_role = "shadow" if lkey == "back_hair" else "base"
-                if len(sub_blocks) > 1 and b_idx != main_b_idx:
+                if not puzzle and len(sub_blocks) > 1 and b_idx != main_b_idx:
                     if bl < main_l - 6.0:
                         default_role = "shadow"
                     elif bl > main_l + 6.5 and main_l >= 38.0:
@@ -642,10 +656,12 @@ def build_planar_facets(
     region_map, records = _contract_small_slivers(
         region_map,
         records,
-        smooth_lab,
+        material_lab,
         prep.ink_mask,
         target_regions=cfg.target_regions,
         min_area=min_region_px,
+        protected_parts={pid for pid, kind in sem.part_kind.items() if kind == "eyewear"},
+        scan_budget=puzzle,
     )
 
     return FacetPlan(
@@ -667,6 +683,8 @@ def _contract_small_slivers(
     *,
     target_regions: int,
     min_area: int,
+    protected_parts: set[int],
+    scan_budget: bool,
 ) -> tuple[np.ndarray, dict[int, RegionRecord]]:
     labels = region_map.copy()
     current_records = dict(records)
@@ -707,34 +725,36 @@ def _contract_small_slivers(
 
         means_lab: dict[int, np.ndarray] = {rid: smooth_lab[labels == rid].mean(axis=0) for rid in active}
 
-        candidates: list[int] = []
+        slivers: set[int] = set()
         for rid in active:
             rec = current_records[rid]
-            if rec.layer_key == "face":
+            if rec.layer_key == "face" or rec.part_id in protected_parts:
                 continue
             floor = max(12, min_area // 3) if rec.layer_key == "accessories" else min_area
             if areas[rid] < floor:
-                candidates.append(rid)
+                slivers.add(rid)
 
         excess = len(active) - target_regions
-        if not candidates and excess > 0:
+        candidates = sorted(slivers, key=lambda r: (areas[r], r))
+        if (scan_budget or not candidates) and excess > 0:
             mergeable = [
                 rid
                 for rid in active
-                if current_records[rid].layer_key not in ("face", "accessories")
+                if rid not in slivers and current_records[rid].layer_key not in ("face", "accessories")
             ]
             mergeable.sort(key=lambda r: areas[r])
-            candidates = mergeable[: max(1, excess)]
+            candidates.extend(mergeable if scan_budget else mergeable[:excess])
 
         if not candidates:
             break
 
-        candidates.sort(key=lambda r: areas[r])
-        merged_any = False
+        merge_count = 0
         used: set[int] = set()
         remap = np.arange(max_id + 1, dtype=np.int32)
 
         for src in candidates:
+            if src not in slivers and merge_count >= excess:
+                break
             if src in used:
                 continue
             nbrs = [n for n in adj.get(src, {}) if n not in used]
@@ -745,6 +765,8 @@ def _contract_small_slivers(
 
             def cost(dst: int) -> float:
                 dst_rec = current_records[dst]
+                if dst_rec.part_id in protected_parts and dst_rec.part_id != src_rec.part_id:
+                    return 1e6
                 if dst_rec.layer_key == "face" and not is_tiny:
                     return 1e6
                 de = float(deltaE_ciede2000(means_lab[src], means_lab[dst]))
@@ -766,9 +788,9 @@ def _contract_small_slivers(
             remap[src] = best_dst
             used.add(src)
             used.add(best_dst)
-            merged_any = True
+            merge_count += 1
 
-        if not merged_any:
+        if not merge_count:
             break
 
         labels = remap[labels]
