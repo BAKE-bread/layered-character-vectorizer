@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "layered-character-vector-generator"
-version = "0.2.0"
-description = "Semantic layered polygonal SVG generator for anime and character illustrations"
+name = "layered-character-vectorizer"
+version = "0.3.0"
+description = "PaperCut (纸形) - Layered character vectorizer for anime and character illustrations"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -16,6 +16,8 @@ dependencies = [
     "shapely>=2.1",
     "onnxruntime>=1.18",
     "opencv-python-headless>=4.8",
+    "torch>=2.1",
+    "torchvision>=0.16",
 ]
 
 [project.scripts]

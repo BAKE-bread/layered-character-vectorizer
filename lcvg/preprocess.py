@@ -25,6 +25,7 @@ class PreprocessedInput:
     ink_mask: np.ndarray  # (H, W) bool detected thin lineart strokes
     bbox: tuple[int, int, int, int]  # (x0, y0, x1, y1) of foreground
     metadata: dict[str, Any]
+    roi_box: tuple[int, int, int, int] | None = None  # (rx0, ry0, rx1, ry1) in source canvas
 
 
 def _unpremultiply_rgba_on_white(rgba: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -35,8 +36,13 @@ def _unpremultiply_rgba_on_white(rgba: np.ndarray) -> tuple[np.ndarray, np.ndarr
     return np.clip(np.rint(comp), 0, 255).astype(np.uint8), rgba[:, :, 3]
 
 
-def resize_working(image: Image.Image, working_side: int) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int]]:
+def resize_working(
+    image: Image.Image,
+    working_side: int,
+) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int], tuple[int, int, int, int]]:
     orig_size = image.size
+    w, h = orig_size
+    roi_box = (0, 0, w, h)
     has_alpha = "A" in image.getbands() or "transparency" in image.info
     if has_alpha:
         rgba_im = image.convert("RGBA")
@@ -48,22 +54,45 @@ def resize_working(image: Image.Image, working_side: int) -> tuple[np.ndarray, n
         rgba_im = None
         use_alpha = False
 
-    w, h = orig_size
-    scale = min(1.0, float(working_side) / float(max(w, h))) if max(w, h) > working_side else 1.0
+    # Subject-scale-normalized ROI: when an RGBA asset carries generous transparent margin,
+    # allocate working resolution based on the character's actual occupied region so adding
+    # transparent padding never shrinks the character or inflates lineart ratios!
+    work_src_rgba = rgba_im
+    work_src_rgb: Image.Image | None = None
+    if use_alpha and rgba_im is not None:
+        alpha_arr = np.asarray(rgba_im.getchannel("A"), dtype=np.uint8)
+        nz_y, nz_x = np.nonzero(alpha_arr >= 16)
+        if len(nz_x) > 0:
+            ax0, ax1 = int(nz_x.min()), int(nz_x.max()) + 1
+            ay0, ay1 = int(nz_y.min()), int(nz_y.max()) + 1
+            aw, ah = ax1 - ax0, ay1 - ay0
+            if aw < int(0.80 * w) or ah < int(0.80 * h):
+                pad = max(6, int(round(0.06 * max(aw, ah))))
+                rx0, ry0 = max(0, ax0 - pad), max(0, ay0 - pad)
+                rx1, ry1 = min(w, ax1 + pad), min(h, ay1 + pad)
+                roi_box = (rx0, ry0, rx1, ry1)
+                work_src_rgba = rgba_im.crop(roi_box)
+    else:
+        work_src_rgb = image.convert("RGB")
+
+    rw_src = roi_box[2] - roi_box[0]
+    rh_src = roi_box[3] - roi_box[1]
+    scale = min(1.0, float(working_side) / float(max(rw_src, rh_src))) if max(rw_src, rh_src) > working_side else 1.0
     # Also upscale very tiny pixel-art sprites (e.g. 144x144) moderately so polygonal grid has clean resolution
-    if max(w, h) < 360:
-        scale = float(480) / float(max(w, h))
-        resample_rgb = Image.Resampling.NEAREST if max(w, h) <= 220 else Image.Resampling.LANCZOS
+    if max(rw_src, rh_src) < 360:
+        scale = float(480) / float(max(rw_src, rh_src))
+        resample_rgb = Image.Resampling.NEAREST if max(rw_src, rh_src) <= 220 else Image.Resampling.LANCZOS
     else:
         resample_rgb = Image.Resampling.LANCZOS
 
-    ww, wh = max(32, int(round(w * scale))), max(32, int(round(h * scale)))
-    if use_alpha and rgba_im is not None:
-        resized_rgba = np.asarray(rgba_im.resize((ww, wh), resample_rgb), dtype=np.uint8)
+    ww, wh = max(32, int(round(rw_src * scale))), max(32, int(round(rh_src * scale)))
+    if use_alpha and work_src_rgba is not None:
+        resized_rgba = np.asarray(work_src_rgba.resize((ww, wh), resample_rgb), dtype=np.uint8)
         rgb, alpha = _unpremultiply_rgba_on_white(resized_rgba)
-        return rgb, alpha, orig_size
-    rgb_im = image.convert("RGB").resize((ww, wh), resample_rgb)
-    return np.asarray(rgb_im, dtype=np.uint8), None, orig_size
+        return rgb, alpha, orig_size, roi_box
+    assert work_src_rgb is not None
+    rgb_im = work_src_rgb.resize((ww, wh), resample_rgb)
+    return np.asarray(rgb_im, dtype=np.uint8), None, orig_size, roi_box
 
 
 def _estimate_flat_border_background(rgb: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
@@ -339,11 +368,14 @@ def preprocess_image(
     ink_removal_strength: float = 1.0,
     user_mask: Image.Image | None = None,
 ) -> PreprocessedInput:
-    rgb, alpha, orig_size = resize_working(image, working_side)
+    rgb, alpha, orig_size, roi_box = resize_working(image, working_side)
     wh, ww = rgb.shape[:2]
     mask_arr: np.ndarray | None = None
     if user_mask is not None:
-        mask_arr = np.asarray(user_mask.convert("L").resize((ww, wh), Image.Resampling.NEAREST)) > 127
+        mask_l = user_mask.convert("L")
+        if roi_box != (0, 0, orig_size[0], orig_size[1]):
+            mask_l = mask_l.crop(roi_box)
+        mask_arr = np.asarray(mask_l.resize((ww, wh), Image.Resampling.NEAREST)) > 127
 
     foreground, fg_meta = isolate_character_foreground(rgb, alpha, hub, user_mask=mask_arr)
     ys, xs = np.nonzero(foreground)
@@ -354,6 +386,7 @@ def preprocess_image(
 
     fg_meta["ink_erased_px"] = int(ink_mask.sum())
     fg_meta["ink_fraction"] = round(float(ink_mask.sum()) / max(1, int(foreground.sum())), 4)
+    fg_meta["roi_box"] = list(roi_box)
     return PreprocessedInput(
         source_size=orig_size,
         working_size=(ww, wh),
@@ -364,4 +397,5 @@ def preprocess_image(
         ink_mask=ink_mask,
         bbox=bbox,
         metadata=fg_meta,
+        roi_box=roi_box,
     )

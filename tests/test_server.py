@@ -69,6 +69,25 @@ def test_studio_server_status_and_showcase_lifecycle(tmp_path: Path) -> None:
             re_out = json.loads(r.read().decode("utf-8"))
         assert re_out["preset"] == "standard"
         assert re_out["stats"]["perception_cached"] is True
+
+        # Saving twice within the same second produces two distinct files under pipeline.output_dir
+        save_payload = json.dumps({"name": "same_name", "svg": svg_text}).encode("utf-8")
+        paths = []
+        for _ in range(2):
+            req_save = urllib.request.Request(
+                f"{base}/api/save",
+                method="POST",
+                data=save_payload,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_save, timeout=5) as r:
+                saved = json.loads(r.read().decode("utf-8"))
+            assert saved["ok"] is True
+            p = Path(saved["path"])
+            assert p.is_file()
+            assert p.is_relative_to(pipe.output_dir)
+            paths.append(p)
+        assert paths[0] != paths[1]
     finally:
         server.shutdown()
         server.server_close()

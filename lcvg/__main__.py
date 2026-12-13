@@ -26,7 +26,7 @@ def _parse_hex_rgb(value: str) -> tuple[int, int, int]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lcvg",
-        description="分层角色多边形矢量生成器 (Layered Character Vector Generator)",
+        description="纸形 PaperCut · 分层角色矢量化工具 (Layered Character Vectorizer)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -127,40 +127,57 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_root.mkdir(parents=True, exist_ok=True)
         montage_rows = []
         summary = []
+        stem_counts: dict[str, int] = {}
+        for f in files:
+            stem_counts[f.stem] = stem_counts.get(f.stem, 0) + 1
 
         for idx, fpath in enumerate(files, start=1):
             print(f"[{idx}/{len(files)}] {fpath.name} ...", flush=True)
-            with Image.open(fpath) as src_im:
-                src_copy = src_im.copy()
-            cols: list[tuple[str, Image.Image]] = [("Source", src_copy)]
-            item_summary: dict[str, object] = {"file": fpath.name, "variants": {}}
+            raw_id = pipe.compute_bytes_id(fpath.read_bytes())[:8]
+            out_folder_name = f"{fpath.stem}-{raw_id}" if stem_counts[fpath.stem] > 1 else fpath.stem
+            item_summary: dict[str, object] = {
+                "file": fpath.name,
+                "source": str(fpath),
+                "hash_prefix": raw_id,
+                "status": "ok",
+                "variants": {},
+            }
+            try:
+                with Image.open(fpath) as src_im:
+                    src_copy = src_im.copy()
+                cols: list[tuple[str, Image.Image]] = [("Source", src_copy)]
 
-            for p_idx, preset_name in enumerate(args.presets):
-                cfg = resolve_config(preset_name, use_sam2=False if args.no_sam2 else None)
-                res = pipe.run_file(fpath, cfg, use_cache=True)
-                saved = res.save_bundle(out_root / fpath.stem, stem=preset_name)
-                cols.append((preset_name.capitalize(), res.preview))
-                if p_idx == 0:
-                    cols.append(("Neutral", res.neutral_preview))
-                check = verify_layered_svg(res.svg)
-                item_summary["variants"][preset_name] = {  # type: ignore[index]
-                    "svg": str(saved["svg"]),
-                    "elapsed_s": res.stats["elapsed_seconds"],
-                    "regions": res.stats["region_count"],
-                    "vertices": res.stats["vertex_count"],
-                    "colors": res.stats["unique_colors"],
-                    "layers": check["semantic_group_count"],
-                }
-            montage_rows.append((fpath.stem[:20], cols))
+                for p_idx, preset_name in enumerate(args.presets):
+                    cfg = resolve_config(preset_name, use_sam2=False if args.no_sam2 else None)
+                    res = pipe.run_file(fpath, cfg, use_cache=True)
+                    saved = res.save_bundle(out_root / out_folder_name, stem=preset_name)
+                    cols.append((preset_name.capitalize(), res.preview))
+                    if p_idx == 0:
+                        cols.append(("Neutral", res.neutral_preview))
+                    check = verify_layered_svg(res.svg)
+                    item_summary["variants"][preset_name] = {  # type: ignore[index]
+                        "svg": str(saved["svg"]),
+                        "elapsed_s": res.stats["elapsed_seconds"],
+                        "regions": res.stats["region_count"],
+                        "vertices": res.stats["vertex_count"],
+                        "colors": res.stats["unique_colors"],
+                        "layers": check["semantic_group_count"],
+                    }
+                montage_rows.append((out_folder_name[:22], cols))
+            except Exception as exc:
+                item_summary["status"] = "failed"
+                item_summary["error"] = str(exc)
+                print(f"  [!] 跳过失败项 {fpath.name}: {exc}", file=sys.stderr)
             summary.append(item_summary)
 
-        montage_path = save_montage(montage_rows, out_root / "comparison_montage.jpg")
+        if montage_rows:
+            montage_path = save_montage(montage_rows, out_root / "comparison_montage.jpg")
+            print(f"Batch complete. Montage: {montage_path}")
         (out_root / "batch_summary.json").write_text(
             json.dumps(summary, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        print(f"Batch complete. Montage: {montage_path}")
-        return 0
+        return 0 if any(item["status"] == "ok" for item in summary) else 1
 
     if args.command == "serve":
         from lcvg.server import run_server

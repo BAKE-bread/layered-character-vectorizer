@@ -4,7 +4,31 @@ from __future__ import annotations
 
 import numpy as np
 
-from lcvg.preprocess import erase_ink_lines, l0_structure_smooth
+from PIL import Image
+
+from lcvg.preprocess import erase_ink_lines, l0_structure_smooth, resize_working
+
+
+def test_transparent_padding_preserves_subject_working_scale() -> None:
+    base = Image.new("RGBA", (144, 144), (0, 0, 0, 0))
+    arr = np.zeros((144, 144, 4), dtype=np.uint8)
+    arr[20:124, 30:114] = (230, 140, 160, 255)
+    base = Image.fromarray(arr, "RGBA")
+
+    padded = Image.new("RGBA", (364, 364), (0, 0, 0, 0))
+    padded.paste(base, (110, 110))
+
+    rgb_a, alpha_a, size_a, roi_a = resize_working(base, working_side=768)
+    rgb_b, alpha_b, size_b, roi_b = resize_working(padded, working_side=768)
+
+    assert size_a == (144, 144)
+    assert size_b == (364, 364)
+    assert roi_b != (0, 0, 364, 364)
+    assert alpha_a is not None and alpha_b is not None
+    # Subject occupied area in the working grid stays closely aligned despite +110px transparent margin
+    occ_a = int((alpha_a >= 108).sum())
+    occ_b = int((alpha_b >= 108).sum())
+    assert abs(occ_a - occ_b) / max(1, occ_a) < 0.08
 
 
 def test_erase_ink_lines_removes_thin_outlines_but_preserves_dark_hair_mass() -> None:

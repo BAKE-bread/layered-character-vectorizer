@@ -40,14 +40,28 @@ class ModelReadiness:
     sam2: bool
     cuda_available: bool
     device_name: str
+    torch_available: bool = True
+    torchvision_available: bool = True
+    missing_dependencies: tuple[str, ...] = ()
+
+    @property
+    def weights_ready(self) -> bool:
+        return self.anime_seg and self.clothes_segformer and self.anime_face_unet
+
+    @property
+    def runtime_ready(self) -> bool:
+        return self.torch_available and self.torchvision_available
 
     @property
     def core_ready(self) -> bool:
-        return self.anime_seg and self.clothes_segformer and self.anime_face_unet
+        return self.weights_ready and self.runtime_ready
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "core_ready": self.core_ready,
+            "weights_ready": self.weights_ready,
+            "runtime_ready": self.runtime_ready,
+            "missing_dependencies": list(self.missing_dependencies),
             "anime_seg": self.anime_seg,
             "clothes_segformer": self.clothes_segformer,
             "anime_face_unet": self.anime_face_unet,
@@ -77,30 +91,54 @@ class ModelHub:
     def readiness(self) -> ModelReadiness:
         cuda_ok = False
         dev_name = "CPU"
+        torch_ok = False
+        tv_ok = False
+        missing: list[str] = []
         try:
             import torch
 
+            torch_ok = True
             cuda_ok = bool(torch.cuda.is_available())
             if cuda_ok:
                 dev_name = str(torch.cuda.get_device_name(0))
         except ImportError:
-            pass
+            missing.append("torch")
 
-        sam2_ok = (self.models_dir / "sam2" / "sam2.1_hiera_small.pt").is_file()
+        try:
+            import torchvision  # noqa: F401
+
+            tv_ok = True
+        except ImportError:
+            missing.append("torchvision")
+
+        sam2_ok = torch_ok and (self.models_dir / "sam2" / "sam2.1_hiera_small.pt").is_file()
         if sam2_ok:
             try:
                 import sam2  # noqa: F401
             except ImportError:
                 sam2_ok = False
 
+        anime_seg_ok = (self.models_dir / "anime_seg" / "isnetis.onnx").is_file()
+        clothes_ok = (self.models_dir / "clothes_segformer" / "model.onnx").is_file()
+        face_unet_ok = (self.models_dir / "anime_face_unet" / "UNet.pth").is_file()
+        if not anime_seg_ok:
+            missing.append("models/anime_seg/isnetis.onnx")
+        if not clothes_ok:
+            missing.append("models/clothes_segformer/model.onnx")
+        if not face_unet_ok:
+            missing.append("models/anime_face_unet/UNet.pth")
+
         return ModelReadiness(
-            anime_seg=(self.models_dir / "anime_seg" / "isnetis.onnx").is_file(),
-            clothes_segformer=(self.models_dir / "clothes_segformer" / "model.onnx").is_file(),
-            anime_face_unet=(self.models_dir / "anime_face_unet" / "UNet.pth").is_file(),
+            anime_seg=anime_seg_ok,
+            clothes_segformer=clothes_ok,
+            anime_face_unet=face_unet_ok,
             dwpose=(self.models_dir / "dwpose" / "dw-ll_ucoco_384.onnx").is_file(),
             sam2=sam2_ok,
             cuda_available=cuda_ok,
             device_name=dev_name,
+            torch_available=torch_ok,
+            torchvision_available=tv_ok,
+            missing_dependencies=tuple(missing),
         )
 
     def _ort_session(self, onnx_path: Path) -> ort.InferenceSession:

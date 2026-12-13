@@ -52,14 +52,29 @@ class PlanarCoverage:
         arr = np.asarray([geoms[k] for k in keys], dtype=object)
         return bool(np.all(shapely.is_valid(arr))) and bool(shapely.coverage_is_valid(arr))
 
-    def scale_to(self, target_width: int, target_height: int) -> PlanarCoverage:
-        if abs(self.width - target_width) < 1e-6 and abs(self.height - target_height) < 1e-6:
+    def scale_to(
+        self,
+        target_width: int,
+        target_height: int,
+        roi_box: tuple[int, int, int, int] | None = None,
+    ) -> PlanarCoverage:
+        rx0, ry0, rx1, ry1 = roi_box if roi_box is not None else (0, 0, target_width, target_height)
+        roi_w = max(1.0, float(rx1 - rx0))
+        roi_h = max(1.0, float(ry1 - ry0))
+        if (
+            rx0 == 0
+            and ry0 == 0
+            and abs(self.width - target_width) < 1e-6
+            and abs(self.height - target_height) < 1e-6
+            and abs(roi_w - target_width) < 1e-6
+            and abs(roi_h - target_height) < 1e-6
+        ):
             return self
-        sx = float(target_width) / float(self.width)
-        sy = float(target_height) / float(self.height)
+        sx = roi_w / float(self.width)
+        sy = roi_h / float(self.height)
         scaled = {
             label: tuple(
-                tuple((round(pt[0] * sx, 2), round(pt[1] * sy, 2)) for pt in ring)
+                tuple((round(rx0 + pt[0] * sx, 2), round(ry0 + pt[1] * sy, 2)) for pt in ring)
                 for ring in rings
             )
             for label, rings in self.rings_by_label.items()

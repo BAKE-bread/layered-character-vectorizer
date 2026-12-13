@@ -35,7 +35,7 @@ from lcvg.preprocess import PreprocessedInput, l0_structure_smooth, preprocess_i
 from lcvg.semantics import SemanticParse, parse_character_semantics
 from lcvg.svg_export import export_layered_svg, render_coverage_png
 
-CACHE_SCHEMA_VERSION = "v12"
+CACHE_SCHEMA_VERSION = "v13"
 
 
 def _publish_cache_file(path: Path, data: bytes) -> None:
@@ -143,6 +143,7 @@ class CharacterVectorPipeline:
         meta = {
             "source_size": list(prep.source_size),
             "working_size": list(prep.working_size),
+            "roi_box": list(prep.roi_box) if prep.roi_box is not None else [0, 0, prep.source_size[0], prep.source_size[1]],
             "bbox": list(prep.bbox),
             "head_box": list(sem.head_box),
             "part_layer": {str(k): int(v) for k, v in sem.part_layer.items()},
@@ -184,6 +185,7 @@ class CharacterVectorPipeline:
                     ink_mask=pack["ink_mask"],
                     bbox=tuple(meta["bbox"]),
                     metadata=meta["preprocess_meta"],
+                    roi_box=tuple(meta["roi_box"]) if "roi_box" in meta else None,
                 )
                 sem = SemanticParse(
                     layer_map=pack["layer_map"],
@@ -346,7 +348,7 @@ class CharacterVectorPipeline:
         )
 
         orig_w, orig_h = prep.source_size
-        final_cov = work_cov.scale_to(orig_w, orig_h)
+        final_cov = work_cov.scale_to(orig_w, orig_h, roi_box=prep.roi_box)
 
         if progress_cb:
             progress_cb("正在导出分层 SVG 与抗锯齿预览…")

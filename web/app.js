@@ -3,21 +3,66 @@
 const $ = (id) => document.getElementById(id);
 
 const PRESET_DEFAULTS = {
-  standard: { label: "标准层构", regions: 44, tol: 1.45 },
-  detailed: { label: "精细折面", regions: 68, tol: 0.95 },
-  puzzle: { label: "印象谜题", regions: 22, tol: 2.35 },
+  standard: { label: "标准", regions: 44, tol: 1.45 },
+  detailed: { label: "精细", regions: 68, tol: 0.95 },
+  puzzle: { label: "谜题", regions: 22, tol: 2.35 },
+};
+
+const SHORT_LAYER_LABELS = {
+  back_hair: "后发",
+  lower_garment: "下装",
+  legwear_footwear: "鞋袜",
+  torso_upper: "上装",
+  limbs_skin: "肢体",
+  face: "面部",
+  front_hair: "前发",
+  accessories: "配饰",
 };
 
 let pendingFile = null;
 let currentResult = null;
 let currentPreset = "standard";
 let currentView = "color"; // "color" | "neutral" | "compare"
+let colorScope = "global"; // "global" | "single"
+let selectedRegionId = null;
 let colorSvgDoc = null;
 let neutralSvgDoc = null;
-let baseFills = []; // [{pathId, initialHex}]
-let colorEdits = {}; // {initialHex: newHex}
-let hiddenLayers = new Set();
+let previewBgHex = null;
+let previewTransparent = false;
 let jobTicket = 0;
+
+// Per-draft edits preserved across preset switching:
+// key = `${work_id}:${preset}` -> { globalEdits: {}, regionEdits: {}, hiddenLayers: Set, undoStack: [] }
+const draftEditsMap = new Map();
+
+function activeDraftKey() {
+  return currentResult ? `${currentResult.work_id}:${currentResult.preset}` : null;
+}
+
+function getDraftState(key = activeDraftKey()) {
+  if (!key) {
+    return { globalEdits: {}, regionEdits: {}, hiddenLayers: new Set(), undoStack: [] };
+  }
+  if (!draftEditsMap.has(key)) {
+    draftEditsMap.set(key, {
+      globalEdits: {},
+      regionEdits: {},
+      hiddenLayers: new Set(),
+      undoStack: [],
+    });
+  }
+  return draftEditsMap.get(key);
+}
+
+function pushUndoSnapshot() {
+  const st = getDraftState();
+  st.undoStack.push({
+    globalEdits: { ...st.globalEdits },
+    regionEdits: { ...st.regionEdits },
+    hiddenLayers: [...st.hiddenLayers],
+  });
+  if (st.undoStack.length > 24) st.undoStack.shift();
+}
 
 function setStatus(text) {
   $("statusText").textContent = text;
@@ -32,22 +77,51 @@ async function apiJson(url, options = {}) {
   return data;
 }
 
+function applyTheme(theme) {
+  const clean = theme === "mono" ? "mono" : "rose";
+  document.documentElement.dataset.theme = clean;
+  try {
+    localStorage.setItem("papercut_theme", clean);
+  } catch {
+    // ignore storage errors
+  }
+  document.querySelectorAll(".theme-btn").forEach((btn) => {
+    const active = btn.dataset.themePick === clean;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
+function setDiagOpen(open) {
+  const drawer = $("diagDrawer");
+  drawer.hidden = !open;
+  $("infoToggleBtn").setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) {
+    drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
 function updateStorageUI(storage) {
   if (!storage) return;
   const wc = storage.work_cache;
   const out = storage.outputs;
-  $("workPath").textContent = `${wc.path}（已缓存 ${storage.cached_characters} 角色 · ${wc.megabytes} MB）`;
+  $("workPath").textContent = `${wc.path}（${storage.cached_characters} 角色 · ${wc.megabytes} MB）`;
   $("outputPath").textContent = `${out.path}（${out.files} 文件 · ${out.megabytes} MB）`;
 }
 
 function syncButtons() {
   const hasWork = Boolean(currentResult);
+  const st = getDraftState();
+  const hasEdits = Object.keys(st.globalEdits).length > 0 || Object.keys(st.regionEdits).length > 0;
   $("generateBtn").disabled = !pendingFile && !hasWork;
   $("applyParamsBtn").disabled = !hasWork;
+  $("adaptBgBtn").disabled = !hasWork;
   $("downloadSvgBtn").disabled = !hasWork;
   $("downloadPngBtn").disabled = !hasWork;
   $("saveDiskBtn").disabled = !hasWork;
-  $("resetColorsBtn").disabled = Object.keys(colorEdits).length === 0;
+  $("resetColorsBtn").disabled = !hasEdits;
+  $("undoColorBtn").disabled = st.undoStack.length === 0;
+  $("visibleOnlyWrap").hidden = !hasWork || st.hiddenLayers.size === 0;
 }
 
 function selectPresetUI(preset, syncSliders = true) {
@@ -63,54 +137,148 @@ function selectPresetUI(preset, syncSliders = true) {
   }
 }
 
-function currentSerializedSvg() {
-  const doc = currentView === "neutral" ? neutralSvgDoc : colorSvgDoc;
-  if (!doc) return "";
-  const clone = doc.documentElement.cloneNode(true);
-  for (const layerKey of hiddenLayers) {
-    clone.querySelectorAll(`g[data-layer="${layerKey}"]`).forEach((g) => g.setAttribute("display", "none"));
+function effectiveFillForPath(pathEl, draftState) {
+  const rid = pathEl.getAttribute("data-region");
+  const orig = pathEl.getAttribute("data-orig-fill");
+  if (rid && draftState.regionEdits[rid]) return draftState.regionEdits[rid];
+  if (orig && draftState.globalEdits[orig]) return draftState.globalEdits[orig];
+  return orig || pathEl.getAttribute("fill") || "";
+}
+
+function applyPaperPreview(rootEl, isNeutral) {
+  if (isNeutral) return;
+  const bgRect = rootEl.querySelector("#paper-background");
+  if (previewTransparent) {
+    if (bgRect) bgRect.remove();
+    return;
   }
-  if (currentView !== "neutral") {
+  if (previewBgHex) {
+    if (bgRect) {
+      bgRect.setAttribute("fill", previewBgHex);
+    } else {
+      const ns = "http://www.w3.org/2000/svg";
+      const rect = rootEl.ownerDocument.createElementNS(ns, "rect");
+      rect.setAttribute("id", "paper-background");
+      rect.setAttribute("data-layer", "background");
+      rect.setAttribute("width", "100%");
+      rect.setAttribute("height", "100%");
+      rect.setAttribute("fill", previewBgHex);
+      rootEl.insertBefore(rect, rootEl.firstChild);
+    }
+  }
+}
+
+function currentSerializedSvg() {
+  const isNeutral = currentView === "neutral";
+  const doc = isNeutral ? neutralSvgDoc : colorSvgDoc;
+  if (!doc) return "";
+  const st = getDraftState();
+  const stripHidden = $("exportVisibleOnly").checked && st.hiddenLayers.size > 0;
+  const clone = doc.documentElement.cloneNode(true);
+
+  applyPaperPreview(clone, isNeutral);
+
+  for (const layerKey of st.hiddenLayers) {
+    clone.querySelectorAll(`g[data-layer="${layerKey}"]`).forEach((g) => {
+      if (stripHidden) g.remove();
+      else g.setAttribute("display", "none");
+    });
+  }
+
+  if (!isNeutral) {
     clone.querySelectorAll("path[data-region]").forEach((p) => {
-      const orig = p.getAttribute("data-orig-fill");
-      if (orig && colorEdits[orig]) {
-        p.setAttribute("fill", colorEdits[orig]);
-        if (p.hasAttribute("stroke")) p.setAttribute("stroke", colorEdits[orig]);
+      const nextFill = effectiveFillForPath(p, st);
+      if (nextFill) {
+        p.setAttribute("fill", nextFill);
+        if (p.hasAttribute("stroke")) p.setAttribute("stroke", nextFill);
       }
     });
   }
   return '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
 }
 
+function highlightAffectedShapes(origHex, regionId) {
+  const stage = $("svgStage");
+  const svg = stage.querySelector("svg");
+  if (!svg) return;
+  const st = getDraftState();
+  const matchedLayers = new Set();
+  let matchedCount = 0;
+
+  svg.querySelectorAll("path[data-region]").forEach((p) => {
+    const isHit =
+      colorScope === "single" && regionId
+        ? p.getAttribute("data-region") === String(regionId)
+        : p.getAttribute("data-orig-fill") === origHex;
+    p.classList.toggle("affected-shape", isHit);
+    if (isHit) {
+      matchedCount += 1;
+      const lkey = p.getAttribute("data-layer");
+      if (lkey) matchedLayers.add(lkey);
+    }
+  });
+  stage.classList.toggle("dim-selection", matchedCount > 0);
+
+  if (matchedCount > 0) {
+    const hiddenMatched = [...matchedLayers].filter((k) => st.hiddenLayers.has(k));
+    const layerNames = [...matchedLayers].map((k) => SHORT_LAYER_LABELS[k] || k).join("、");
+    if (colorScope === "single" && regionId) {
+      $("scopeHint").textContent = `已选中单块区域（所属图层：${layerNames}）`;
+    } else {
+      const hiddenNote = hiddenMatched.length ? `（含 ${hiddenMatched.length} 个已隐藏层）` : "";
+      $("scopeHint").textContent = `同色联动将同时修改 ${matchedCount} 块（${layerNames}）${hiddenNote}`;
+    }
+  }
+}
+
+function clearShapeHighlight() {
+  const stage = $("svgStage");
+  stage.classList.remove("dim-selection");
+  stage.querySelectorAll(".affected-shape").forEach((el) => el.classList.remove("affected-shape"));
+}
+
 function renderStageDom() {
   const stage = $("svgStage");
-  const activeDoc = currentView === "neutral" ? neutralSvgDoc : colorSvgDoc;
+  const isNeutral = currentView === "neutral";
+  const activeDoc = isNeutral ? neutralSvgDoc : colorSvgDoc;
   if (!activeDoc) return;
 
+  const st = getDraftState();
   $("sourcePane").hidden = currentView !== "compare";
   $("canvasBoard").classList.toggle("compare-mode", currentView === "compare");
-  $("vectorCaption").textContent =
-    currentView === "neutral"
-      ? "中性结构底稿（与彩图严格共享几何顶点）"
-      : "分层多边形 SVG（点击色面可定位对应色板）";
+  $("vectorCaption").textContent = isNeutral ? "中性结构稿" : "点击画面色面可调色";
 
   const svgNode = activeDoc.documentElement.cloneNode(true);
+  applyPaperPreview(svgNode, isNeutral);
+
   svgNode.querySelectorAll("g[data-layer]").forEach((g) => {
     const key = g.getAttribute("data-layer");
-    if (hiddenLayers.has(key)) {
+    if (st.hiddenLayers.has(key)) {
       g.style.display = "none";
     }
   });
 
-  if (currentView !== "neutral") {
+  if (!isNeutral) {
     svgNode.querySelectorAll("path[data-region]").forEach((p) => {
       const orig = p.getAttribute("data-orig-fill");
-      if (orig && colorEdits[orig]) {
-        p.setAttribute("fill", colorEdits[orig]);
-        if (p.hasAttribute("stroke")) p.setAttribute("stroke", colorEdits[orig]);
+      const rid = p.getAttribute("data-region");
+      const fill = effectiveFillForPath(p, st);
+      if (fill) {
+        p.setAttribute("fill", fill);
+        if (p.hasAttribute("stroke")) p.setAttribute("stroke", fill);
       }
+      p.addEventListener("mouseenter", () => {
+        if (orig) highlightAffectedShapes(orig, rid);
+      });
+      p.addEventListener("mouseleave", clearShapeHighlight);
       p.addEventListener("click", () => {
         if (!orig) return;
+        selectedRegionId = rid;
+        highlightAffectedShapes(orig, rid);
+        if (colorScope === "single" && rid) {
+          openSingleRegionColorPicker(rid, fill || orig);
+          return;
+        }
         const swatchInput = $("swatchGrid").querySelector(`input[data-orig="${orig}"]`);
         if (swatchInput) {
           $("swatchGrid").querySelectorAll(".swatch-item").forEach((s) => s.classList.remove("selected-swatch"));
@@ -125,14 +293,40 @@ function renderStageDom() {
   syncButtons();
 }
 
+function openSingleRegionColorPicker(regionId, initialHex) {
+  const picker = document.createElement("input");
+  picker.type = "color";
+  picker.value = /^#[0-9A-F]{6}$/i.test(initialHex) ? initialHex : "#888888";
+  picker.style.position = "fixed";
+  picker.style.opacity = "0";
+  picker.style.pointerEvents = "none";
+  document.body.append(picker);
+  let snapshotSaved = false;
+  picker.addEventListener("input", () => {
+    if (!snapshotSaved) {
+      pushUndoSnapshot();
+      snapshotSaved = true;
+    }
+    const st = getDraftState();
+    st.regionEdits[regionId] = picker.value.toUpperCase();
+    renderStageDom();
+    buildLayerInspector();
+  });
+  picker.addEventListener("change", () => picker.remove());
+  picker.addEventListener("blur", () => setTimeout(() => picker.remove(), 120));
+  picker.click();
+}
+
 function buildLayerInspector() {
   const container = $("layerList");
   container.replaceChildren();
   if (!currentResult) return;
+  const st = getDraftState();
 
   for (const layer of currentResult.layers) {
+    const isHidden = st.hiddenLayers.has(layer.key);
     const row = document.createElement("div");
-    row.className = "layer-row" + (hiddenLayers.has(layer.key) ? " hidden-layer" : "");
+    row.className = "layer-row" + (isHidden ? " hidden-layer" : "");
 
     const left = document.createElement("div");
     left.className = "layer-left";
@@ -140,31 +334,35 @@ function buildLayerInspector() {
     const toggle = document.createElement("button");
     toggle.type = "button";
     toggle.className = "layer-toggle";
-    toggle.textContent = hiddenLayers.has(layer.key) ? "已隐藏" : "显示中";
+    toggle.textContent = isHidden ? "隐藏" : "显示";
     toggle.addEventListener("click", () => {
-      if (hiddenLayers.has(layer.key)) hiddenLayers.delete(layer.key);
-      else hiddenLayers.add(layer.key);
+      pushUndoSnapshot();
+      if (st.hiddenLayers.has(layer.key)) st.hiddenLayers.delete(layer.key);
+      else st.hiddenLayers.add(layer.key);
       buildLayerInspector();
       renderStageDom();
     });
 
     const title = document.createElement("span");
-    title.textContent = `${layer.label_zh} (${layer.region_count})`;
+    title.className = "layer-name";
+    const shortName = SHORT_LAYER_LABELS[layer.key] || layer.label_zh;
+    title.textContent = `${shortName} ${layer.region_count}`;
+    title.title = layer.label_zh;
     left.append(toggle, title);
 
     const dots = document.createElement("div");
     dots.className = "layer-dots";
-    for (const hex of layer.swatches.slice(0, 5)) {
+    for (const hex of layer.swatches.slice(0, 4)) {
       const dot = document.createElement("span");
       dot.className = "layer-dot";
-      dot.style.background = colorEdits[hex] || hex;
+      dot.style.background = st.globalEdits[hex] || hex;
       dots.append(dot);
     }
 
     row.addEventListener("mouseenter", () => {
       const stage = $("svgStage");
       const target = stage.querySelector(`g[data-layer="${layer.key}"]`);
-      if (target && !hiddenLayers.has(layer.key)) {
+      if (target && !st.hiddenLayers.has(layer.key)) {
         stage.classList.add("dim-others");
         target.classList.add("highlight-layer");
       }
@@ -184,6 +382,7 @@ function buildSwatches() {
   const grid = $("swatchGrid");
   grid.replaceChildren();
   if (!colorSvgDoc) return;
+  const st = getDraftState();
 
   const counts = new Map();
   colorSvgDoc.querySelectorAll("path[data-region]").forEach((p) => {
@@ -198,43 +397,68 @@ function buildSwatches() {
     const input = document.createElement("input");
     input.type = "color";
     input.className = "swatch-item";
-    input.value = colorEdits[hex] || hex;
+    input.value = st.globalEdits[hex] || hex;
     input.dataset.orig = hex;
     input.title = `调整色块 ${hex}`;
+    let dragSnap = false;
+    input.addEventListener("mouseenter", () => highlightAffectedShapes(hex, null));
+    input.addEventListener("focus", () => highlightAffectedShapes(hex, null));
+    input.addEventListener("mouseleave", clearShapeHighlight);
+    input.addEventListener("blur", () => {
+      dragSnap = false;
+      clearShapeHighlight();
+    });
     input.addEventListener("input", () => {
-      colorEdits[hex] = input.value.toUpperCase();
+      if (!dragSnap) {
+        pushUndoSnapshot();
+        dragSnap = true;
+      }
+      st.globalEdits[hex] = input.value.toUpperCase();
       renderStageDom();
       buildLayerInspector();
+    });
+    input.addEventListener("change", () => {
+      dragSnap = false;
     });
     grid.append(input);
   }
 }
 
-async function loadResultIntoStage(result) {
+// Atomic commit: fetch & parse BOTH SVGs first, re-check ticket BEFORE mutating UI state!
+async function loadResultIntoStage(result, ticket) {
+  const [colorXml, neutralXml] = await Promise.all([
+    fetch(result.assets.svg).then((r) => {
+      if (!r.ok) throw new Error("彩色矢量稿读取失败");
+      return r.text();
+    }),
+    fetch(result.assets.neutral_svg).then((r) => {
+      if (!r.ok) throw new Error("中性结构稿读取失败");
+      return r.text();
+    }),
+  ]);
+  // Prevent stale async response from overwriting a newer task!
+  if (ticket !== jobTicket) return false;
+
+  const parser = new DOMParser();
+  const parsedColor = parser.parseFromString(colorXml, "image/svg+xml");
+  const parsedNeutral = parser.parseFromString(neutralXml, "image/svg+xml");
+
   currentResult = result;
-  colorEdits = {};
-  hiddenLayers.clear();
+  colorSvgDoc = parsedColor;
+  neutralSvgDoc = parsedNeutral;
+  selectedRegionId = null;
+
   $("artTitle").textContent = result.title || "角色作品";
   $("sourceImg").src = result.assets.source;
   selectPresetUI(result.preset, false);
 
-  const [colorXml, neutralXml] = await Promise.all([
-    fetch(result.assets.svg).then((r) => r.text()),
-    fetch(result.assets.neutral_svg).then((r) => r.text()),
-  ]);
-
-  const parser = new DOMParser();
-  colorSvgDoc = parser.parseFromString(colorXml, "image/svg+xml");
-  neutralSvgDoc = parser.parseFromString(neutralXml, "image/svg+xml");
-
   const st = result.stats || {};
   $("metricsBar").textContent =
-    `${result.width}×${result.height} · ${st.region_count || 0} 色面 · ` +
-    `${st.vertex_count || 0} 顶点 · ${st.unique_colors || 0} 纯色 · ${st.elapsed_seconds ?? "-"}s`;
+    `${result.width}×${result.height} · ${st.region_count || 0} 面 · ${st.unique_colors || 0} 色`;
 
   if (result.credit) {
     $("creditLine").hidden = false;
-    $("creditLine").textContent = `素材来源说明：${result.credit}`;
+    $("creditLine").textContent = `素材许可：${result.credit}`;
   } else {
     $("creditLine").hidden = true;
   }
@@ -243,6 +467,7 @@ async function loadResultIntoStage(result) {
   buildLayerInspector();
   renderStageDom();
   refreshStatusSnapshot();
+  return true;
 }
 
 async function pollJob(jobId, ticket) {
@@ -250,32 +475,36 @@ async function pollJob(jobId, ticket) {
     const job = await apiJson(`/api/jobs/${jobId}`);
     if (ticket !== jobTicket) return;
     if (job.status === "ready" && job.result) {
-      setStatus(job.result.stats?.perception_cached ? "已从本机感知缓存完成重构" : "分层矢量稿已生成");
-      await loadResultIntoStage(job.result);
+      const committed = await loadResultIntoStage(job.result, ticket);
+      if (committed) {
+        const label = PRESET_DEFAULTS[job.result.preset]?.label || job.result.preset;
+        setStatus(`${label} · 已就绪`);
+      }
       return;
     }
     if (job.status === "failed") {
-      setStatus(job.message || "处理未完成");
+      setStatus(job.message || "生成未完成");
       syncButtons();
       return;
     }
     setStatus(job.message || "正在处理…");
-    await new Promise((r) => setTimeout(r, 450));
+    await new Promise((r) => setTimeout(r, 420));
   }
 }
 
 async function runUpload() {
   if (!pendingFile && currentResult) {
-    return runRestylize();
+    return runRestylize(false);
   }
   if (!pendingFile) return;
+  const fileToRun = pendingFile;
   const ticket = ++jobTicket;
   $("generateBtn").disabled = true;
-  setStatus(`正在上传并分析 ${pendingFile.name} …`);
+  setStatus(`正在分析 ${fileToRun.name}…`);
   try {
     const params = new URLSearchParams({
       preset: currentPreset,
-      filename: pendingFile.name,
+      filename: fileToRun.name,
       regions: $("regionsInput").value,
       tolerance: (Number($("tolInput").value) / 100).toFixed(4),
       background: $("paperColor").value,
@@ -283,7 +512,7 @@ async function runUpload() {
     });
     const job = await apiJson(`/api/jobs?${params.toString()}`, {
       method: "POST",
-      body: pendingFile,
+      body: fileToRun,
     });
     pendingFile = null;
     await pollJob(job.job_id, ticket);
@@ -294,30 +523,43 @@ async function runUpload() {
   }
 }
 
-async function runRestylize() {
+async function runRestylize(adaptBg = false) {
   if (!currentResult) return;
   const ticket = ++jobTicket;
+  const snapTitle = currentResult.title;
+  const snapCredit = currentResult.credit;
+  const snapWorkId = currentResult.work_id;
   $("applyParamsBtn").disabled = true;
-  setStatus("正在基于本机感知缓存重算几何切面…");
+  $("adaptBgBtn").disabled = true;
+  const presetLabel = PRESET_DEFAULTS[currentPreset]?.label || currentPreset;
+  setStatus(adaptBg ? "正在按底色重算配色…" : `正在切换到「${presetLabel}」…`);
   try {
     const payload = {
       preset: currentPreset,
-      title: currentResult.title,
+      title: snapTitle,
       regions: Number($("regionsInput").value),
       tolerance: Number((Number($("tolInput").value) / 100).toFixed(4)),
-      background: $("paperColor").value,
-      transparent: $("transparentBg").checked,
     };
-    const updated = await apiJson(`/api/restylize/${currentResult.work_id}`, {
+    if (adaptBg) {
+      payload.background = $("paperColor").value;
+      payload.transparent = $("transparentBg").checked;
+    }
+    const updated = await apiJson(`/api/restylize/${snapWorkId}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     if (ticket !== jobTicket) return;
-    updated.credit = currentResult.credit;
-    const presetLabel = (PRESET_DEFAULTS[updated.preset] && PRESET_DEFAULTS[updated.preset].label) || updated.preset;
-    setStatus(`已切换至「${presetLabel}」（重算耗时 ${updated.stats.synthesis_seconds}s）`);
-    await loadResultIntoStage(updated);
+    updated.credit = snapCredit;
+    if (adaptBg) {
+      previewBgHex = null;
+      previewTransparent = false;
+    }
+    const committed = await loadResultIntoStage(updated, ticket);
+    if (committed) {
+      const doneLabel = PRESET_DEFAULTS[updated.preset]?.label || updated.preset;
+      setStatus(`${doneLabel} · ${updated.stats.synthesis_seconds}s`);
+    }
   } catch (err) {
     if (ticket === jobTicket) setStatus(err.message);
   } finally {
@@ -328,8 +570,10 @@ async function runRestylize() {
 async function openShowcase(slug, btnEl) {
   const ticket = ++jobTicket;
   pendingFile = null;
+  previewBgHex = null;
+  previewTransparent = false;
   document.querySelectorAll(".showcase-btn").forEach((b) => b.classList.toggle("active", b === btnEl));
-  setStatus("正在加载实测角色样张…");
+  setStatus("正在准备示例…");
   try {
     const job = await apiJson(`/api/showcase/${slug}?preset=${encodeURIComponent(currentPreset)}`, {
       method: "POST",
@@ -343,26 +587,20 @@ async function openShowcase(slug, btnEl) {
 function handleChosenFile(file) {
   if (!file) return;
   if (file.size > 25 * 1024 * 1024) {
-    setStatus("图片大小超过 25 MB 上限，请压缩后再试。");
+    setStatus("图片超过 25 MB，请压缩后再试。");
     return;
   }
   pendingFile = file;
   document.querySelectorAll(".showcase-btn").forEach((b) => b.classList.remove("active"));
-  const previewUrl = URL.createObjectURL(file);
-  $("sourceImg").src = previewUrl;
-  $("sourcePane").hidden = false;
-  $("artTitle").textContent = file.name;
-  setStatus("已就绪，点击左侧「生成分层矢量稿」开始构建。");
+  setStatus(`已选择 ${file.name}，点击「生成设计」开始处理`);
   syncButtons();
 }
 
-function triggerDownload(blob, ext) {
-  const stem = ((currentResult && currentResult.title) || "character").replace(/\.[^.]+$/, "");
-  const suffix = currentView === "neutral" ? "neutral" : currentPreset;
+function triggerDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${stem}-${suffix}.${ext}`;
+  a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
@@ -371,10 +609,17 @@ async function refreshStatusSnapshot() {
   try {
     const status = await apiJson("/api/status");
     const m = status.models;
-    $("deviceBadge").textContent = m.cuda_available ? `● GPU 加速 (${m.device_name})` : "● CPU 离线推理";
-    $("modelBadge").textContent = m.core_ready
-      ? `核心模型已齐备${m.sam2 ? " · SAM2 已启用" : ""}`
-      : "部分本地模型缺失";
+    const chip = $("infoToggleBtn");
+    if (m.core_ready) {
+      chip.classList.remove("chip-warn");
+      $("deviceBadge").textContent = m.cuda_available ? "本机 GPU" : "本机 CPU";
+      $("modelBadge").textContent = `${m.device_name}${m.sam2 ? " · SAM2 已启用" : ""}`;
+    } else {
+      chip.classList.add("chip-warn");
+      $("deviceBadge").textContent = "环境待补齐";
+      const miss = (m.missing_dependencies || []).join(", ");
+      $("modelBadge").textContent = miss ? `缺少：${miss}` : "部分模型或依赖未就绪";
+    }
     updateStorageUI(status.storage);
     return status;
   } catch (err) {
@@ -384,6 +629,14 @@ async function refreshStatusSnapshot() {
 }
 
 function wireEvents() {
+  document.querySelectorAll(".theme-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applyTheme(btn.dataset.themePick));
+  });
+
+  $("infoToggleBtn").addEventListener("click", () => setDiagOpen($("diagDrawer").hidden));
+  $("footerDiagBtn").addEventListener("click", () => setDiagOpen($("diagDrawer").hidden));
+  $("closeDiagBtn").addEventListener("click", () => setDiagOpen(false));
+
   $("fileInput").addEventListener("change", (e) => handleChosenFile(e.target.files[0]));
   const dz = $("dropzone");
   dz.addEventListener("dragover", (e) => {
@@ -401,7 +654,7 @@ function wireEvents() {
     btn.addEventListener("click", () => {
       selectPresetUI(btn.dataset.preset, true);
       if (currentResult && !pendingFile) {
-        runRestylize();
+        runRestylize(false);
       }
     });
   });
@@ -413,8 +666,21 @@ function wireEvents() {
     $("tolVal").textContent = `${Number(e.target.value).toFixed(2)}%`;
   });
 
+  // Live background preview ONLY — never silently mutates character colors!
+  $("paperColor").addEventListener("input", (e) => {
+    previewBgHex = e.target.value.toUpperCase();
+    previewTransparent = false;
+    $("transparentBg").checked = false;
+    renderStageDom();
+  });
+  $("transparentBg").addEventListener("change", (e) => {
+    previewTransparent = e.target.checked;
+    renderStageDom();
+  });
+
   $("generateBtn").addEventListener("click", runUpload);
-  $("applyParamsBtn").addEventListener("click", runRestylize);
+  $("applyParamsBtn").addEventListener("click", () => runRestylize(false));
+  $("adaptBgBtn").addEventListener("click", () => runRestylize(true));
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -424,41 +690,85 @@ function wireEvents() {
     });
   });
 
+  document.querySelectorAll(".mini-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      colorScope = btn.dataset.scope;
+      document.querySelectorAll(".mini-btn").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+      $("scopeHint").textContent =
+        colorScope === "single"
+          ? "当前仅修改点中的单块区域。"
+          : "点选色块即可联动修改同色区域。";
+    });
+  });
+
   $("showAllLayersBtn").addEventListener("click", () => {
-    hiddenLayers.clear();
+    const st = getDraftState();
+    if (st.hiddenLayers.size === 0) return;
+    pushUndoSnapshot();
+    st.hiddenLayers.clear();
     buildLayerInspector();
     renderStageDom();
   });
 
-  $("resetColorsBtn").addEventListener("click", () => {
-    colorEdits = {};
+  $("undoColorBtn").addEventListener("click", () => {
+    const st = getDraftState();
+    const prev = st.undoStack.pop();
+    if (!prev) return;
+    st.globalEdits = prev.globalEdits;
+    st.regionEdits = prev.regionEdits;
+    st.hiddenLayers = new Set(prev.hiddenLayers);
     buildSwatches();
     buildLayerInspector();
     renderStageDom();
   });
 
+  $("resetColorsBtn").addEventListener("click", () => {
+    pushUndoSnapshot();
+    const st = getDraftState();
+    st.globalEdits = {};
+    st.regionEdits = {};
+    buildSwatches();
+    buildLayerInspector();
+    renderStageDom();
+  });
+
+  // Atomic export snapshot captured synchronously at click time
   $("downloadSvgBtn").addEventListener("click", () => {
+    if (!currentResult) return;
     const xml = currentSerializedSvg();
     if (!xml) return;
-    triggerDownload(new Blob([xml], { type: "image/svg+xml;charset=utf-8" }), "svg");
+    const stem = (currentResult.title || "character").replace(/\.[^.]+$/, "");
+    const suffix = currentView === "neutral" ? "neutral" : currentResult.preset;
+    triggerDownload(new Blob([xml], { type: "image/svg+xml;charset=utf-8" }), `${stem}-${suffix}.svg`);
   });
 
   $("downloadPngBtn").addEventListener("click", async () => {
-    const xml = currentSerializedSvg();
-    if (!xml || !currentResult) return;
-    const svgBlob = new Blob([xml], { type: "image/svg+xml;charset=utf-8" });
+    if (!currentResult) return;
+    const snapXml = currentSerializedSvg();
+    if (!snapXml) return;
+    const snapW = currentResult.width;
+    const snapH = currentResult.height;
+    const stem = (currentResult.title || "character").replace(/\.[^.]+$/, "");
+    const suffix = currentView === "neutral" ? "neutral" : currentResult.preset;
+    const filename = `${stem}-${suffix}.png`;
+
+    const svgBlob = new Blob([snapXml], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(svgBlob);
     try {
       const img = new Image();
       img.src = url;
       await img.decode();
       const canvas = document.createElement("canvas");
-      canvas.width = currentResult.width;
-      canvas.height = currentResult.height;
+      canvas.width = snapW;
+      canvas.height = snapH;
       const ctx = canvas.getContext("2d");
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, snapW, snapH);
       canvas.toBlob((pngBlob) => {
-        if (pngBlob) triggerDownload(pngBlob, "png");
+        if (pngBlob) triggerDownload(pngBlob, filename);
       }, "image/png");
     } finally {
       URL.revokeObjectURL(url);
@@ -466,15 +776,17 @@ function wireEvents() {
   });
 
   $("saveDiskBtn").addEventListener("click", async () => {
-    const xml = currentSerializedSvg();
-    if (!xml || !currentResult) return;
+    if (!currentResult) return;
+    const snapXml = currentSerializedSvg();
+    if (!snapXml) return;
+    const snapTitle = currentResult.title || "character";
     try {
       const res = await apiJson("/api/save", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: currentResult.title, svg: xml }),
+        body: JSON.stringify({ name: snapTitle, svg: snapXml }),
       });
-      setStatus(`已落盘至 ${res.path}`);
+      setStatus(`已保存副本至 ${res.path}`);
       refreshStatusSnapshot();
     } catch (err) {
       setStatus(err.message);
@@ -483,6 +795,11 @@ function wireEvents() {
 }
 
 (async function init() {
+  try {
+    applyTheme(localStorage.getItem("papercut_theme") || "rose");
+  } catch {
+    applyTheme("rose");
+  }
   wireEvents();
   const status = await refreshStatusSnapshot();
   if (!status) return;

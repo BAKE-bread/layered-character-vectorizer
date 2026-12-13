@@ -48,26 +48,26 @@ MIME_TYPES = {
 PRESET_CATALOG = [
     {
         "id": "standard",
-        "label": "标准层构",
-        "subtitle": "均衡保留发型、服饰折面与标志性配饰（约 35–55 面）",
+        "label": "标准",
+        "subtitle": "均衡折面与配饰",
     },
     {
         "id": "detailed",
-        "label": "精细折面",
-        "subtitle": "保留更丰富的衣褶层次、发束切面与局部装饰（约 60–85 面）",
+        "label": "精细",
+        "subtitle": "保留更多层次",
     },
     {
         "id": "puzzle",
-        "label": "印象谜题",
-        "subtitle": "大块几何概括，突出代表色与核心特征，适合猜角色或极简海报（约 16–26 面）",
+        "label": "谜题",
+        "subtitle": "大块极简猜角色",
     },
 ]
 
 SHOWCASE_CANDIDATES: tuple[tuple[str, str, str, str], ...] = (
-    ("madoka_seated", "坐姿双马尾角色", "assets/examples/dev/input-example.jpg", ""),
-    ("sailor_lean", "俯身水手服角色", "assets/examples/dev/input-example4.jpg", ""),
-    ("staff_mage", "持杖黑袍角色", "assets/examples/cohort/anime-version-of-catonkeyboards-magic-girl.png", "原作 Spring Spring (CC BY 4.0)"),
-    ("glasses_shirt", "粉框眼镜半身像", "assets/examples/cohort/girl-with-glasses.png", "OpenGameArt 公开许可"),
+    ("madoka_seated", "坐姿角色", "assets/examples/dev/input-example.jpg", ""),
+    ("sailor_lean", "水手服角色", "assets/examples/dev/input-example4.jpg", ""),
+    ("staff_mage", "持杖角色", "assets/examples/cohort/anime-version-of-catonkeyboards-magic-girl.png", "原作 Spring Spring (CC BY 4.0)"),
+    ("glasses_shirt", "眼镜角色", "assets/examples/cohort/girl-with-glasses.png", "OpenGameArt 公开许可"),
 )
 
 
@@ -402,10 +402,10 @@ def create_handler(state: StudioState):
                     name = re.sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fff]+", "_", str(req.get("name", "character"))).strip("_") or "character"
                     if not svg_text.lstrip().startswith("<?xml") and "<svg" not in svg_text[:300]:
                         raise ValueError("无效的 SVG 内容")
-                    dest_dir = OUTPUT_DIR / "saved"
+                    dest_dir = state.pipeline.output_dir / "saved"
                     dest_dir.mkdir(parents=True, exist_ok=True)
                     stamp = time.strftime("%Y%m%d-%H%M%S")
-                    out_svg = dest_dir / f"{name}-{stamp}.svg"
+                    out_svg = dest_dir / f"{name}-{stamp}-{uuid.uuid4().hex[:6]}.svg"
                     out_svg.write_text(svg_text, encoding="utf-8")
                     self._json({"ok": True, "path": str(out_svg)})
                     return
@@ -425,9 +425,9 @@ def run_server(host: str = "127.0.0.1", port: int = 7870, open_browser: bool = T
     state = StudioState()
     server = ThreadingHTTPServer((host, port), create_handler(state))
     url = f"http://{host}:{port}/"
-    print(f"\nLayered Character Vector Studio 已启动：{url}")
-    print(f"感知缓存目录：{state.pipeline.work_dir}")
-    print(f"成品输出目录：{state.pipeline.output_dir}")
+    print(f"\n纸形 PaperCut 本地工作台已启动：{url}")
+    print(f"缓存目录：{state.pipeline.work_dir}")
+    print(f"输出目录：{state.pipeline.output_dir}")
     print("按 Ctrl+C 结束本机服务。\n", flush=True)
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
