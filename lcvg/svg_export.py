@@ -52,7 +52,7 @@ def export_layered_svg(
         (
             f'<svg xmlns="http://www.w3.org/2000/svg" '
             f'viewBox="0 0 {w_str} {h_str}" width="{w_str}" height="{h_str}" '
-            f'data-generator="layered-character-vector-generator" '
+            f'data-generator="layered-character-vectorizer" '
             f'data-variant="{escape(variant_tag, quote=True)}" '
             f'shape-rendering="geometricPrecision">'
         ),

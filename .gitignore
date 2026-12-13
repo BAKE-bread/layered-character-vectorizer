@@ -2,10 +2,14 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
 work/
 output/
 models/
-vendor/vtracer/bin/
+vendor/
+prompt/
 assets/examples/
-assets/references/*.jpg
-.pytest_cache/
+assets/references/
+docs/ARCHITECTURE_DECISION.md
+docs/DESIGN_REVIEW.md
+docs/PRODUCT_DIRECTION.md

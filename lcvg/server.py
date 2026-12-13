@@ -64,10 +64,10 @@ PRESET_CATALOG = [
 ]
 
 SHOWCASE_CANDIDATES: tuple[tuple[str, str, str, str], ...] = (
-    ("madoka_seated", "坐姿角色", "assets/examples/dev/input-example.jpg", ""),
-    ("sailor_lean", "水手服角色", "assets/examples/dev/input-example4.jpg", ""),
-    ("staff_mage", "持杖角色", "assets/examples/cohort/anime-version-of-catonkeyboards-magic-girl.png", "原作 Spring Spring (CC BY 4.0)"),
-    ("glasses_shirt", "眼镜角色", "assets/examples/cohort/girl-with-glasses.png", "OpenGameArt 公开许可"),
+    ("staff_mage", "持杖角色", "assets/examples/cohort/anime-version-of-catonkeyboards-magic-girl.png", "Spring Spring · CC BY 4.0"),
+    ("glasses_shirt", "眼镜角色", "assets/examples/cohort/girl-with-glasses.png", "queenofzan · CC BY 3.0"),
+    ("casual_boy", "少年立绘", "assets/examples/cohort/boy.png", "Aeihu · CC BY 3.0"),
+    ("vn_character", "极简立绘", "assets/examples/cohort/vn-characters.png", "Cabbit · CC0"),
 )
 
 
