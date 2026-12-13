@@ -30,6 +30,10 @@ let neutralSvgDoc = null;
 let previewBgHex = null;
 let previewTransparent = false;
 let jobTicket = 0;
+let editingShowcase = false;
+let pendingSlotIndex = null;
+let showcaseItems = [];
+let activeShowcaseSlug = null;
 
 // Per-draft edits preserved across preset switching:
 // key = `${work_id}:${preset}` -> { globalEdits: {}, regionEdits: {}, hiddenLayers: Set, undoStack: [] }
@@ -572,7 +576,11 @@ async function openShowcase(slug, btnEl) {
   pendingFile = null;
   previewBgHex = null;
   previewTransparent = false;
-  document.querySelectorAll(".showcase-btn").forEach((b) => b.classList.toggle("active", b === btnEl));
+  activeShowcaseSlug = slug;
+  document.querySelectorAll(".showcase-btn").forEach((b) => {
+    const match = btnEl ? b === btnEl : b.dataset.slug === slug;
+    b.classList.toggle("active", match);
+  });
   setStatus("正在准备示例…");
   try {
     const job = await apiJson(`/api/showcase/${slug}?preset=${encodeURIComponent(currentPreset)}`, {
@@ -582,6 +590,119 @@ async function openShowcase(slug, btnEl) {
   } catch (err) {
     if (ticket === jobTicket) setStatus(err.message);
   }
+}
+
+async function replaceShowcaseSlot(slotIndex, file) {
+  if (!file) return;
+  if (file.size > 25 * 1024 * 1024) {
+    setStatus("示例图片超过 25 MB，请压缩后再试。");
+    return;
+  }
+  setStatus(`正在更新示例 ${slotIndex + 1}…`);
+  try {
+    const params = new URLSearchParams({ title: file.name });
+    const res = await apiJson(`/api/showcase-slot/${slotIndex}?${params.toString()}`, {
+      method: "POST",
+      body: file,
+    });
+    showcaseItems = res.examples || [];
+    renderShowcaseGrid();
+    await openShowcase(res.slug, null);
+  } catch (err) {
+    setStatus(err.message);
+  }
+}
+
+async function resetShowcaseSlot(slotIndex) {
+  setStatus(`正在恢复默认示例 ${slotIndex + 1}…`);
+  try {
+    const res = await apiJson(`/api/showcase-slot/${slotIndex}/reset`, { method: "POST" });
+    showcaseItems = res.examples || [];
+    renderShowcaseGrid();
+    if (activeShowcaseSlug === res.slug) {
+      await openShowcase(res.slug, null);
+    } else {
+      setStatus("已恢复默认示例");
+    }
+  } catch (err) {
+    setStatus(err.message);
+  }
+}
+
+function renderShowcaseGrid() {
+  const list = $("showcaseList");
+  list.replaceChildren();
+  showcaseItems.forEach((ex) => {
+    const card = document.createElement("div");
+    card.className = "showcase-card";
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "showcase-btn" + (activeShowcaseSlug === ex.slug ? " active" : "");
+    btn.dataset.slug = ex.slug;
+    btn.dataset.slot = String(ex.slot_index);
+
+    const img = document.createElement("img");
+    img.src = ex.thumb;
+    img.alt = "";
+    const label = document.createElement("span");
+    label.textContent = ex.title;
+    btn.append(img, label);
+
+    btn.addEventListener("click", () => {
+      if (editingShowcase) {
+        pendingSlotIndex = ex.slot_index;
+        $("slotFileInput").value = "";
+        $("slotFileInput").click();
+        return;
+      }
+      openShowcase(ex.slug, btn);
+    });
+
+    // Direct drag-and-drop onto any showcase slot card replaces it effortlessly
+    btn.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      btn.classList.add("slot-dragover");
+    });
+    btn.addEventListener("dragleave", () => btn.classList.remove("slot-dragover"));
+    btn.addEventListener("drop", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      btn.classList.remove("slot-dragover");
+      const dropped = e.dataTransfer.files[0];
+      if (dropped) replaceShowcaseSlot(ex.slot_index, dropped);
+    });
+
+    card.append(btn);
+
+    if (editingShowcase) {
+      const actions = document.createElement("div");
+      actions.className = "slot-actions";
+
+      const pickBtn = document.createElement("button");
+      pickBtn.type = "button";
+      pickBtn.className = "slot-mini-btn";
+      pickBtn.textContent = "换图";
+      pickBtn.addEventListener("click", () => {
+        pendingSlotIndex = ex.slot_index;
+        $("slotFileInput").value = "";
+        $("slotFileInput").click();
+      });
+      actions.append(pickBtn);
+
+      if (ex.is_custom) {
+        const rstBtn = document.createElement("button");
+        rstBtn.type = "button";
+        rstBtn.className = "slot-mini-btn";
+        rstBtn.textContent = "恢复";
+        rstBtn.addEventListener("click", () => resetShowcaseSlot(ex.slot_index));
+        actions.append(rstBtn);
+      }
+      card.append(actions);
+    }
+
+    list.append(card);
+  });
 }
 
 function handleChosenFile(file) {
@@ -636,6 +757,21 @@ function wireEvents() {
   $("infoToggleBtn").addEventListener("click", () => setDiagOpen($("diagDrawer").hidden));
   $("footerDiagBtn").addEventListener("click", () => setDiagOpen($("diagDrawer").hidden));
   $("closeDiagBtn").addEventListener("click", () => setDiagOpen(false));
+
+  $("editShowcaseBtn").addEventListener("click", () => {
+    editingShowcase = !editingShowcase;
+    $("editShowcaseBtn").textContent = editingShowcase ? "完成" : "更换";
+    $("showcaseEditHint").hidden = !editingShowcase;
+    renderShowcaseGrid();
+  });
+  $("slotFileInput").addEventListener("change", (e) => {
+    const file = e.target.files[0];
+    if (file && pendingSlotIndex !== null) {
+      const idx = pendingSlotIndex;
+      pendingSlotIndex = null;
+      replaceShowcaseSlot(idx, file);
+    }
+  });
 
   $("fileInput").addEventListener("change", (e) => handleChosenFile(e.target.files[0]));
   const dz = $("dropzone");
@@ -804,22 +940,9 @@ function wireEvents() {
   const status = await refreshStatusSnapshot();
   if (!status) return;
 
-  const list = $("showcaseList");
-  list.replaceChildren();
-  status.examples.forEach((ex, idx) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "showcase-btn";
-    const img = document.createElement("img");
-    img.src = ex.thumb;
-    img.alt = "";
-    const label = document.createElement("span");
-    label.textContent = ex.title;
-    btn.append(img, label);
-    btn.addEventListener("click", () => openShowcase(ex.slug, btn));
-    list.append(btn);
-    if (idx === 0) {
-      openShowcase(ex.slug, btn);
-    }
-  });
+  showcaseItems = status.examples || [];
+  renderShowcaseGrid();
+  if (showcaseItems.length > 0) {
+    openShowcase(showcaseItems[0].slug, null);
+  }
 })();

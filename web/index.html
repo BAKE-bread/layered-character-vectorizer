@@ -45,15 +45,15 @@
           <div class="preset-group" id="presetGroup" role="radiogroup" aria-label="风格档位">
             <button type="button" class="preset-card active" data-preset="standard">
               <span class="preset-name">标准</span>
-              <span class="preset-desc">均衡折面与配饰</span>
+              <span class="preset-desc">均衡折面</span>
             </button>
             <button type="button" class="preset-card" data-preset="detailed">
               <span class="preset-name">精细</span>
-              <span class="preset-desc">保留更多层次</span>
+              <span class="preset-desc">丰富层次</span>
             </button>
             <button type="button" class="preset-card" data-preset="puzzle">
               <span class="preset-name">谜题</span>
-              <span class="preset-desc">大块极简猜角色</span>
+              <span class="preset-desc">极简猜题</span>
             </button>
           </div>
 
@@ -89,7 +89,12 @@
         </section>
 
         <section class="block">
-          <h2>示例</h2>
+          <div class="block-head">
+            <h2>示例</h2>
+            <button type="button" id="editShowcaseBtn" class="btn-link">更换</button>
+          </div>
+          <p class="field-note" id="showcaseEditHint" hidden>点选槽位换图，或直接将图片拖到任意示例卡片上。</p>
+          <input type="file" id="slotFileInput" accept="image/png,image/jpeg,image/webp" hidden>
           <div class="showcase-list" id="showcaseList"></div>
         </section>
       </aside>

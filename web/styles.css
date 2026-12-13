@@ -1,17 +1,17 @@
 :root,
 [data-theme="rose"] {
-  --bg-page: #f7f0f2;
-  --bg-card: #fffcfd;
-  --bg-subtle: #f3e9ec;
-  --bg-stage: #efe4e8;
-  --stage-dot: rgba(154, 59, 82, 0.09);
+  --bg-page: #faf6f7;
+  --bg-card: #ffffff;
+  --bg-subtle: #f6f0f2;
+  --bg-stage: #f4eef0;
+  --stage-dot: rgba(154, 59, 82, 0.07);
   --ink-main: #252226;
-  --ink-muted: #70646a;
-  --border: #e6d7dd;
-  --border-strong: #d3bcc5;
+  --ink-muted: #70656a;
+  --border: #ece2e5;
+  --border-strong: #dccbd1;
   --accent: #9a3b52;
   --accent-hover: #7f2d42;
-  --accent-soft: #fae9ee;
+  --accent-soft: #fcf1f4;
   --accent-text: #7b2b40;
   --btn-primary-bg: #252226;
   --btn-primary-hover: #3a343b;
@@ -480,7 +480,15 @@ code {
   gap: 8px;
 }
 
+.showcase-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .showcase-btn {
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -496,8 +504,9 @@ code {
   transition: border-color 0.14s, background 0.14s;
 }
 
-.showcase-btn:hover {
-  border-color: var(--border-strong);
+.showcase-btn:hover,
+.showcase-btn.slot-dragover {
+  border-color: var(--accent);
 }
 
 .showcase-btn.active {
@@ -520,6 +529,30 @@ code {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 100%;
+}
+
+.slot-actions {
+  display: flex;
+  gap: 4px;
+  justify-content: center;
+}
+
+.slot-mini-btn {
+  flex: 1 1 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-card);
+  color: var(--ink-main);
+  font-family: inherit;
+  font-size: 11px;
+  padding: 3px 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.slot-mini-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* Stage Column */

@@ -88,6 +88,29 @@ def test_studio_server_status_and_showcase_lifecycle(tmp_path: Path) -> None:
             assert p.is_relative_to(pipe.output_dir)
             paths.append(p)
         assert paths[0] != paths[1]
+
+        # Customize showcase slot 0 with a tiny valid PNG and then reset back to default
+        from PIL import Image
+        import io as _io
+
+        buf = _io.BytesIO()
+        Image.new("RGB", (64, 64), (220, 140, 160)).save(buf, format="PNG")
+        req_slot = urllib.request.Request(
+            f"{base}/api/showcase-slot/0?title=my_custom_hero.png",
+            method="POST",
+            data=buf.getvalue(),
+        )
+        with urllib.request.urlopen(req_slot, timeout=5) as r:
+            slot_res = json.loads(r.read().decode("utf-8"))
+        assert slot_res["ok"] is True
+        assert slot_res["examples"][0]["is_custom"] is True
+        assert slot_res["examples"][0]["title"] == "my_custom_hero"
+
+        req_reset = urllib.request.Request(f"{base}/api/showcase-slot/0/reset", method="POST", data=b"")
+        with urllib.request.urlopen(req_reset, timeout=5) as r:
+            rst_res = json.loads(r.read().decode("utf-8"))
+        assert rst_res["ok"] is True
+        assert rst_res["examples"][0]["is_custom"] is False
     finally:
         server.shutdown()
         server.server_close()

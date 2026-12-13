@@ -91,19 +91,119 @@ class StudioState:
         self.showcase_map: dict[str, dict[str, Any]] = {}
         self._index_showcase()
 
+    def _showcase_config_path(self) -> Path:
+        return self.pipeline.work_dir / "showcase_slots.json"
+
+    def _load_showcase_overrides(self) -> dict[str, dict[str, Any]]:
+        cfg_path = self._showcase_config_path()
+        if not cfg_path.is_file():
+            return {}
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_showcase_overrides(self, overrides: dict[str, dict[str, Any]]) -> None:
+        cfg_path = self._showcase_config_path()
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(overrides, indent=2, ensure_ascii=False), encoding="utf-8")
+
     def _index_showcase(self) -> None:
         root = ASSETS_DIR.parent
-        for slug, title, rel_path, credit in SHOWCASE_CANDIDATES:
+        overrides = self._load_showcase_overrides()
+        updated: dict[str, dict[str, Any]] = {}
+        for idx, (slug, default_title, rel_path, default_credit) in enumerate(SHOWCASE_CANDIDATES):
+            custom = overrides.get(str(idx))
+            if isinstance(custom, dict) and custom.get("file"):
+                cpath = (self.pipeline.work_dir / "showcase" / str(custom["file"])).resolve()
+                if cpath.is_file():
+                    raw = cpath.read_bytes()
+                    work_id = self.pipeline.compute_bytes_id(raw)
+                    updated[slug] = {
+                        "slot_index": idx,
+                        "slug": slug,
+                        "work_id": work_id,
+                        "title": str(custom.get("title") or default_title)[:18],
+                        "credit": "",
+                        "is_custom": True,
+                        "source_path": cpath,
+                    }
+                    continue
             fpath = (root / rel_path).resolve()
             if fpath.is_file():
                 work_id = self.pipeline.compute_bytes_id(fpath.read_bytes())
-                self.showcase_map[slug] = {
+                updated[slug] = {
+                    "slot_index": idx,
                     "slug": slug,
                     "work_id": work_id,
-                    "title": title,
-                    "credit": credit,
+                    "title": default_title,
+                    "credit": default_credit,
+                    "is_custom": False,
                     "source_path": fpath,
                 }
+        with self.lock:
+            self.showcase_map = updated
+
+    def list_examples(self) -> list[dict[str, Any]]:
+        with self.lock:
+            items = sorted(self.showcase_map.values(), key=lambda x: int(x.get("slot_index", 0)))
+        return [
+            {
+                "slot_index": item["slot_index"],
+                "slug": item["slug"],
+                "work_id": item["work_id"],
+                "title": item["title"],
+                "credit": item["credit"],
+                "is_custom": bool(item.get("is_custom", False)),
+                "cached": self.pipeline.has_perception_cache(item["work_id"]),
+                "thumb": f"/api/art/{item['work_id']}/source",
+            }
+            for item in items
+        ]
+
+    def set_showcase_slot(self, slot_index: int, payload: bytes, title: str | None = None) -> dict[str, Any]:
+        if not (0 <= slot_index < len(SHOWCASE_CANDIDATES)):
+            raise ValueError(f"示例槽位超出范围 (0–{len(SHOWCASE_CANDIDATES) - 1})")
+        with Image.open(io.BytesIO(payload)) as im:
+            fmt = im.format or ""
+            if fmt not in ("PNG", "JPEG", "WEBP"):
+                raise ValueError("示例图片仅支持 PNG、JPG 或 WebP 格式。")
+            if im.width * im.height > 36_000_000:
+                raise ValueError("图像分辨率超过 3600 万像素上限。")
+            im.verify()
+
+        ext = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}[fmt]
+        work_id = self.pipeline.compute_bytes_id(payload)
+        slot_dir = self.pipeline.work_dir / "showcase"
+        slot_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"slot-{slot_index}-{work_id[:12]}.{ext}"
+        dest = slot_dir / fname
+        if not dest.is_file():
+            dest.write_bytes(payload)
+
+        clean_title = (title or "").strip()
+        if clean_title:
+            clean_title = Path(clean_title).stem[:16] or f"自定义 {slot_index + 1}"
+        else:
+            clean_title = f"自定义 {slot_index + 1}"
+
+        overrides = self._load_showcase_overrides()
+        overrides[str(slot_index)] = {"file": fname, "title": clean_title}
+        self._save_showcase_overrides(overrides)
+        self._index_showcase()
+        slug = SHOWCASE_CANDIDATES[slot_index][0]
+        return {"ok": True, "slug": slug, "slot_index": slot_index, "examples": self.list_examples()}
+
+    def reset_showcase_slot(self, slot_index: int) -> dict[str, Any]:
+        if not (0 <= slot_index < len(SHOWCASE_CANDIDATES)):
+            raise ValueError(f"示例槽位超出范围 (0–{len(SHOWCASE_CANDIDATES) - 1})")
+        overrides = self._load_showcase_overrides()
+        overrides.pop(str(slot_index), None)
+        self._save_showcase_overrides(overrides)
+        self._index_showcase()
+        slug = SHOWCASE_CANDIDATES[slot_index][0]
+        return {"ok": True, "slug": slug, "slot_index": slot_index, "examples": self.list_examples()}
 
     def remember_render(self, result: RenderResult) -> str:
         key = f"{result.work_id}:{result.preset}:{uuid.uuid4().hex[:8]}"
@@ -244,17 +344,6 @@ def create_handler(state: StudioState):
             path = parsed.path
 
             if path == "/api/status":
-                examples = [
-                    {
-                        "slug": item["slug"],
-                        "work_id": item["work_id"],
-                        "title": item["title"],
-                        "credit": item["credit"],
-                        "cached": state.pipeline.has_perception_cache(item["work_id"]),
-                        "thumb": f"/api/art/{item['work_id']}/source",
-                    }
-                    for item in state.showcase_map.values()
-                ]
                 self._json(
                     {
                         "ok": True,
@@ -264,7 +353,7 @@ def create_handler(state: StudioState):
                             {"key": s.key, "svg_id": s.svg_id, "label": s.label_zh}
                             for s in LAYER_SPECS
                         ],
-                        "examples": examples,
+                        "examples": state.list_examples(),
                         "storage": state.pipeline.storage_info(),
                     }
                 )
@@ -364,6 +453,24 @@ def create_handler(state: StudioState):
                     )
                     self._json(job, HTTPStatus.ACCEPTED)
                     return
+
+                if path.startswith("/api/showcase-slot/"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 3:
+                        slot_idx = int(parts[2])
+                        if query.get("reset", ["0"])[0] in ("1", "true"):
+                            self._json(state.reset_showcase_slot(slot_idx), HTTPStatus.OK)
+                            return
+                        if not body:
+                            self._json({"error": "未收到示例图片数据"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        title = query.get("title", [query.get("filename", [""])[0]])[0]
+                        self._json(state.set_showcase_slot(slot_idx, body, title=title), HTTPStatus.OK)
+                        return
+                    if len(parts) == 4 and parts[3] == "reset":
+                        slot_idx = int(parts[2])
+                        self._json(state.reset_showcase_slot(slot_idx), HTTPStatus.OK)
+                        return
 
                 if path.startswith("/api/showcase/"):
                     slug = path.rsplit("/", 1)[-1]
