@@ -11,3 +11,6 @@ prompt/
 assets/examples/dev/
 assets/references/
 docs/
+docs/
+!assets/docs/
+!assets/docs/**
