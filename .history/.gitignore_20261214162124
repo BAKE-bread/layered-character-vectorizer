@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+work/
+output/
+models/
+vendor/
+prompt/
+assets/examples/dev/
+assets/references/
+docs/

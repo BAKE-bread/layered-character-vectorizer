@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+work/
+output/
+models/
+vendor/
+prompt/
+assets/examples/
+assets/references/
+docs/ARCHITECTURE_DECISION.md
+docs/DESIGN_REVIEW.md
+docs/PRODUCT_DIRECTION.md

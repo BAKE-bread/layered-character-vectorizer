@@ -8,8 +8,6 @@ output/
 models/
 vendor/
 prompt/
-assets/examples/
+assets/examples/dev/
 assets/references/
-docs/ARCHITECTURE_DECISION.md
-docs/DESIGN_REVIEW.md
-docs/PRODUCT_DIRECTION.md
+docs/
