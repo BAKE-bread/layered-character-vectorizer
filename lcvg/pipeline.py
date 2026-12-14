@@ -208,6 +208,7 @@ class CharacterVectorPipeline:
         config: RenderConfig | None = None,
         *,
         use_cache: bool = True,
+        auto_download: bool | None = None,
         progress_cb: Callable[[str], None] | None = None,
     ) -> RenderResult:
         cfg = config or resolve_config("standard")
@@ -216,7 +217,16 @@ class CharacterVectorPipeline:
             ext = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}.get(opened.format or "", "png")
             opened.load()
             image = opened.copy()
-        return self._execute(work_id, image, payload, ext, cfg, use_cache=use_cache, progress_cb=progress_cb)
+        return self._execute(
+            work_id,
+            image,
+            payload,
+            ext,
+            cfg,
+            use_cache=use_cache,
+            auto_download=auto_download,
+            progress_cb=progress_cb,
+        )
 
     def run_file(
         self,
@@ -224,6 +234,7 @@ class CharacterVectorPipeline:
         config: RenderConfig | None = None,
         *,
         use_cache: bool = True,
+        auto_download: bool | None = None,
         user_mask_path: str | Path | None = None,
         progress_cb: Callable[[str], None] | None = None,
     ) -> RenderResult:
@@ -244,6 +255,7 @@ class CharacterVectorPipeline:
             ext,
             cfg,
             use_cache=use_cache and user_mask is None,
+            auto_download=auto_download,
             user_mask=user_mask,
             progress_cb=progress_cb,
         )
@@ -276,6 +288,7 @@ class CharacterVectorPipeline:
         cfg: RenderConfig,
         *,
         use_cache: bool = True,
+        auto_download: bool | None = None,
         user_mask: Image.Image | None = None,
         progress_cb: Callable[[str], None] | None = None,
     ) -> RenderResult:
@@ -284,6 +297,13 @@ class CharacterVectorPipeline:
         if cached is not None:
             prep, sem = cached
             return self._synthesize_from_perception(work_id, prep, sem, cfg, t0, cache_hit=True, progress_cb=progress_cb)
+
+        self.hub.ensure_models(
+            include_optional=True,
+            include_sam2=None if cfg.use_sam2 else False,
+            auto_download=auto_download,
+            progress_cb=progress_cb,
+        )
 
         if progress_cb:
             progress_cb("正在分离角色前景并消融线稿…")

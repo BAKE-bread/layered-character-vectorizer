@@ -1,23 +1,128 @@
 """Singleton local perception model hub (GPU when available, CPU fallback).
 
 All weights live under ``models/`` inside this repository so runtime execution
-has zero external workspace dependencies and performs no network requests.
+uses exact repository-pinned versions with zero external workspace dependencies.
+When required weights are absent, :meth:`ModelHub.ensure_models` can
+automatically fetch pinned checkpoints, verify their SHA-256 digests, and
+place them in the expected ``models/`` directory layout (with ``--offline`` /
+``LCVG_OFFLINE=1`` opt-out for strictly air-gapped environments).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import onnxruntime as ort
 from PIL import Image
 
 from lcvg.config import MODELS_DIR
+
+
+HF_OFFICIAL_ORIGIN = "https://huggingface.co"
+HF_DEFAULT_MIRROR = "https://hf-mirror.com"
+
+
+@dataclass(frozen=True, slots=True)
+class ModelAssetSpec:
+    """Pinned checkpoint / config artifact specification under ``models/``."""
+
+    group: str  # "core" | "dwpose" | "sam2"
+    rel_path: str
+    required: bool
+    urls: tuple[str, ...]
+    accepted_sha256: tuple[str, ...]
+    expected_bytes: int
+    description: str
+
+
+MODEL_ASSETS: tuple[ModelAssetSpec, ...] = (
+    ModelAssetSpec(
+        group="core",
+        rel_path="anime_seg/isnetis.onnx",
+        required=True,
+        urls=("https://huggingface.co/skytnt/anime-seg/resolve/main/isnetis.onnx",),
+        accepted_sha256=("f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",),
+        expected_bytes=176_069_933,
+        description="AnimeSeg ISNet foreground segmentation ONNX",
+    ),
+    ModelAssetSpec(
+        group="core",
+        rel_path="clothes_segformer/model.onnx",
+        required=True,
+        urls=("https://huggingface.co/mattmdjaga/segformer_b2_clothes/resolve/main/onnx/model.onnx",),
+        accepted_sha256=(
+            # Official Hugging Face onnx/model.onnx
+            "a93a8dac171b5c1fcc53632a8bfc180bfd9759ea69a3e207451bb07f76add54f",
+            # Equivalent local Optimum export
+            "12aee5578c95cd43706062d9a37e7359b320c147c92c437681c730a580716ef4",
+        ),
+        expected_bytes=110_039_290,
+        description="SegFormer-B2 18-class clothing & human parser ONNX",
+    ),
+    ModelAssetSpec(
+        group="core",
+        rel_path="clothes_segformer/config.json",
+        required=True,
+        urls=("https://huggingface.co/mattmdjaga/segformer_b2_clothes/resolve/main/onnx/config.json",),
+        accepted_sha256=(
+            "936129706296da80364299e721f506453e492f8348cb54f400e9d769afc90282",
+            "afe72a34cd87509e2118f4c2ba99afc1c9ba807f852d77676b5437c11bfccdec",
+        ),
+        expected_bytes=1_717,
+        description="SegFormer-B2 label mapping config.json",
+    ),
+    ModelAssetSpec(
+        group="core",
+        rel_path="clothes_segformer/preprocessor_config.json",
+        required=True,
+        urls=("https://huggingface.co/mattmdjaga/segformer_b2_clothes/resolve/main/onnx/preprocessor_config.json",),
+        accepted_sha256=(
+            "b2809158244ec204c8a031976da7851775b53a50028b8a93000ed906184c505b",
+            "e5a25d8fc054bf780be930e161b47d188bec1b0bf0a44fd5fdfb3f3312c0be0b",
+        ),
+        expected_bytes=431,
+        description="SegFormer-B2 input normalization preprocessor_config.json",
+    ),
+    ModelAssetSpec(
+        group="core",
+        rel_path="anime_face_unet/UNet.pth",
+        required=True,
+        urls=("https://huggingface.co/bdsqlsz/qinglong_controlnet-lllite/resolve/main/Annotators/UNet.pth",),
+        accepted_sha256=("96c2a509b3eb1b2083b5384bbc30808dc205f370c513ee930e644edc0ea4688d",),
+        expected_bytes=6_428_741,
+        description="Anime-Face-Segmentation 7-class MobileNetV2-UNet weights",
+    ),
+    ModelAssetSpec(
+        group="dwpose",
+        rel_path="dwpose/dw-ll_ucoco_384.onnx",
+        required=False,
+        urls=("https://huggingface.co/yzd-v/DWPose/resolve/main/dw-ll_ucoco_384.onnx",),
+        accepted_sha256=("724f4ff2439ed61afb86fb8a1951ec39c6220682803b4a8bd4f598cd913b1843",),
+        expected_bytes=134_399_116,
+        description="DWPose 133-keypoint WholeBody ONNX",
+    ),
+    ModelAssetSpec(
+        group="sam2",
+        rel_path="sam2/sam2.1_hiera_small.pt",
+        required=False,
+        urls=(
+            "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_small.pt",
+            "https://huggingface.co/facebook/sam2.1-hiera-small/resolve/main/sam2.1_hiera_small.pt",
+        ),
+        accepted_sha256=("6d1aa6f30de5c92224f8172114de081d104bbd23dd9dc5c58996f0cad5dc4d38",),
+        expected_bytes=184_416_285,
+        description="Meta SAM 2.1 Hiera-Small optional GPU boundary refiner",
+    ),
+)
 
 
 ANIME_FACE_CLASSES: tuple[str, ...] = (
@@ -75,9 +180,15 @@ class ModelReadiness:
 class ModelHub:
     """Lazy, thread-safe loader for local discriminative vision models."""
 
-    def __init__(self, models_dir: Path = MODELS_DIR) -> None:
+    def __init__(
+        self,
+        models_dir: Path = MODELS_DIR,
+        assets: tuple[ModelAssetSpec, ...] = MODEL_ASSETS,
+    ) -> None:
         self.models_dir = Path(models_dir).resolve()
+        self.assets = assets
         self._lock = threading.Lock()
+        self._download_lock = threading.Lock()
         self._anime_seg_session: ort.InferenceSession | None = None
         self._clothes_session: ort.InferenceSession | None = None
         self._clothes_cfg: dict[str, Any] | None = None
@@ -87,6 +198,240 @@ class ModelHub:
         self._unet_device: str = "cpu"
         self._sam2_predictor: Any = None
         self._sam2_lock = threading.Lock()
+
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest().lower()
+
+    @staticmethod
+    def _sam2_runtime_available() -> tuple[bool, bool]:
+        """Return (sam2_pkg_ok, cuda_ok) without failing if optional packages are absent."""
+        cuda_ok = False
+        try:
+            import torch
+
+            cuda_ok = bool(torch.cuda.is_available())
+        except ImportError:
+            return False, False
+        try:
+            import sam2  # noqa: F401
+
+            return True, cuda_ok
+        except ImportError:
+            return False, cuda_ok
+
+    @staticmethod
+    def _candidate_urls(base_urls: tuple[str, ...], mirror: str | None = None) -> list[str]:
+        env_mirror = (mirror or os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
+        candidates: list[str] = []
+
+        def add(u: str) -> None:
+            if u not in candidates:
+                candidates.append(u)
+
+        # If caller or HF_ENDPOINT specifies a Hugging Face mirror, try it first for HF URLs
+        if env_mirror and env_mirror != HF_OFFICIAL_ORIGIN:
+            for u in base_urls:
+                if u.startswith(HF_OFFICIAL_ORIGIN):
+                    add(env_mirror + u[len(HF_OFFICIAL_ORIGIN) :])
+
+        for u in base_urls:
+            add(u)
+
+        # Automatic China-friendly hf-mirror fallback if official huggingface.co fails or times out
+        for u in base_urls:
+            if u.startswith(HF_OFFICIAL_ORIGIN):
+                add(HF_DEFAULT_MIRROR + u[len(HF_OFFICIAL_ORIGIN) :])
+
+        return candidates
+
+    def _select_assets(
+        self,
+        *,
+        include_optional: bool = True,
+        include_sam2: bool | None = None,
+    ) -> list[ModelAssetSpec]:
+        if include_sam2 is None:
+            sam2_pkg_ok, cuda_ok = self._sam2_runtime_available()
+            want_sam2 = include_optional and sam2_pkg_ok and cuda_ok
+        else:
+            want_sam2 = bool(include_sam2)
+
+        selected: list[ModelAssetSpec] = []
+        for spec in self.assets:
+            if spec.group == "core":
+                selected.append(spec)
+            elif spec.group == "dwpose" and include_optional:
+                selected.append(spec)
+            elif spec.group == "sam2" and want_sam2:
+                selected.append(spec)
+        return selected
+
+    def verify_models(self, *, include_optional: bool = True) -> dict[str, dict[str, Any]]:
+        """Check existence, byte size, and SHA-256 of every pinned asset under ``models/``."""
+        results: dict[str, dict[str, Any]] = {}
+        for spec in self.assets:
+            if not include_optional and not spec.required:
+                continue
+            target = self.models_dir / spec.rel_path
+            if not target.is_file():
+                results[spec.rel_path] = {
+                    "group": spec.group,
+                    "required": spec.required,
+                    "status": "missing",
+                    "expected_bytes": spec.expected_bytes,
+                    "accepted_sha256": list(spec.accepted_sha256),
+                }
+                continue
+            actual_bytes = target.stat().st_size
+            actual_sha = self._file_sha256(target)
+            ok = actual_sha in spec.accepted_sha256
+            results[spec.rel_path] = {
+                "group": spec.group,
+                "required": spec.required,
+                "status": "ok" if ok else "mismatch",
+                "actual_bytes": actual_bytes,
+                "expected_bytes": spec.expected_bytes,
+                "sha256": actual_sha,
+                "accepted_sha256": list(spec.accepted_sha256),
+            }
+        return results
+
+    def ensure_models(
+        self,
+        *,
+        include_optional: bool = True,
+        include_sam2: bool | None = None,
+        auto_download: bool | None = None,
+        repair_mismatched: bool = False,
+        mirror: str | None = None,
+        timeout_seconds: float = 30.0,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Ensure pinned perception checkpoints exist under ``models/``.
+
+        - Zero network calls when all requested files are already present (unless ``repair_mismatched=True``
+          finds a SHA-256 mismatch).
+        - Honors ``LCVG_OFFLINE=1`` when ``auto_download`` is ``None``.
+        - Downloads into a temporary ``.part`` file, validates SHA-256 before moving into place,
+          and falls back across ``HF_ENDPOINT`` / ``hf-mirror.com`` automatically.
+        """
+        if auto_download is None:
+            auto_download = os.environ.get("LCVG_OFFLINE", "").strip().lower() not in {"1", "true", "yes"}
+
+        selected = self._select_assets(include_optional=include_optional, include_sam2=include_sam2)
+        with self._download_lock:
+            self.models_dir.mkdir(parents=True, exist_ok=True)
+            pending: list[tuple[ModelAssetSpec, str]] = []
+            already_present: list[str] = []
+            mismatched_readonly: list[str] = []
+
+            for spec in selected:
+                target = self.models_dir / spec.rel_path
+                if not target.is_file() or target.stat().st_size == 0:
+                    pending.append((spec, "missing"))
+                elif repair_mismatched:
+                    digest = self._file_sha256(target)
+                    if digest in spec.accepted_sha256:
+                        already_present.append(spec.rel_path)
+                    else:
+                        pending.append((spec, "mismatch"))
+                else:
+                    already_present.append(spec.rel_path)
+
+            if not pending:
+                return {
+                    "ok": True,
+                    "models_dir": str(self.models_dir),
+                    "downloaded": [],
+                    "present": already_present,
+                    "mismatched": [],
+                }
+
+            if not auto_download:
+                missing_list = ", ".join(spec.rel_path for spec, _ in pending)
+                raise FileNotFoundError(
+                    f"缺少本地视觉模型文件：{missing_list}。"
+                    f"请运行 `python -m lcvg models` 自动下载并校验，或取消 LCVG_OFFLINE / --offline。"
+                )
+
+            downloaded: list[str] = []
+            for idx, (spec, reason) in enumerate(pending, start=1):
+                if reason == "mismatch" and not repair_mismatched:
+                    mismatched_readonly.append(spec.rel_path)
+                    continue
+                target = self.models_dir / spec.rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                part_path = target.with_name(f".{target.name}.part")
+                urls = self._candidate_urls(spec.urls, mirror=mirror)
+                size_mb = spec.expected_bytes / (1024 * 1024)
+                if progress_cb:
+                    progress_cb(
+                        f"正在下载模型 ({idx}/{len(pending)}): {spec.rel_path} ({size_mb:.1f} MB)…"
+                    )
+
+                last_err: Exception | None = None
+                success = False
+                for url in urls:
+                    try:
+                        req = urllib.request.Request(url, headers={"User-Agent": "layered-character-vectorizer/0.3"})
+                        hasher = hashlib.sha256()
+                        downloaded_bytes = 0
+                        next_report_pct = 20
+                        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+                            total_hdr = resp.headers.get("Content-Length")
+                            total_bytes = int(total_hdr) if total_hdr and total_hdr.isdigit() else spec.expected_bytes
+                            with part_path.open("wb") as out_f:
+                                while True:
+                                    chunk = resp.read(262_144)
+                                    if not chunk:
+                                        break
+                                    out_f.write(chunk)
+                                    hasher.update(chunk)
+                                    downloaded_bytes += len(chunk)
+                                    if progress_cb and total_bytes >= 2_000_000:
+                                        pct = int(min(99, (downloaded_bytes * 100) // max(1, total_bytes)))
+                                        if pct >= next_report_pct:
+                                            progress_cb(
+                                                f"正在下载模型 ({idx}/{len(pending)}): {spec.rel_path} · {pct}%"
+                                            )
+                                            next_report_pct += 20
+
+                        digest = hasher.hexdigest().lower()
+                        if digest not in spec.accepted_sha256:
+                            raise ValueError(
+                                f"{spec.rel_path} SHA-256 校验未通过：收到 {digest}，期望 {spec.accepted_sha256[0]}"
+                            )
+                        part_path.replace(target)
+                        downloaded.append(spec.rel_path)
+                        success = True
+                        break
+                    except (OSError, urllib.error.URLError, ValueError) as exc:
+                        last_err = exc
+
+                if not success:
+                    raise RuntimeError(
+                        f"下载或校验模型 {spec.rel_path} 失败：{last_err}。"
+                        f"可尝试 `python -m lcvg models --mirror https://hf-mirror.com`。"
+                    ) from last_err
+
+            if progress_cb and downloaded:
+                progress_cb(f"已完成 {len(downloaded)} 个模型文件下载与 SHA-256 校验。")
+
+            return {
+                "ok": True,
+                "models_dir": str(self.models_dir),
+                "downloaded": downloaded,
+                "present": already_present,
+                "mismatched": mismatched_readonly,
+            }
 
     def readiness(self) -> ModelReadiness:
         cuda_ok = False
@@ -119,12 +464,18 @@ class ModelHub:
                 sam2_ok = False
 
         anime_seg_ok = (self.models_dir / "anime_seg" / "isnetis.onnx").is_file()
-        clothes_ok = (self.models_dir / "clothes_segformer" / "model.onnx").is_file()
+        clothes_files = (
+            "clothes_segformer/model.onnx",
+            "clothes_segformer/config.json",
+            "clothes_segformer/preprocessor_config.json",
+        )
+        clothes_ok = all((self.models_dir / rel).is_file() for rel in clothes_files)
         face_unet_ok = (self.models_dir / "anime_face_unet" / "UNet.pth").is_file()
         if not anime_seg_ok:
             missing.append("models/anime_seg/isnetis.onnx")
-        if not clothes_ok:
-            missing.append("models/clothes_segformer/model.onnx")
+        for rel in clothes_files:
+            if not (self.models_dir / rel).is_file():
+                missing.append(f"models/{rel}")
         if not face_unet_ok:
             missing.append("models/anime_face_unet/UNet.pth")
 

@@ -19,8 +19,21 @@ def _layer_geometry(svg: str) -> list:
 
 
 def test_end_to_end_presets_and_cache_restylize(tmp_path: Path) -> None:
-    sample = ASSETS_DIR / "examples" / "cohort" / "girl-with-glasses.png"
-    assert sample.is_file()
+    cohort_dir = ASSETS_DIR / "examples" / "cohort"
+    sample = next(
+        (
+            p
+            for p in (
+                cohort_dir / "girl-with-glasses.png",
+                cohort_dir / "boy.png",
+                cohort_dir / "anime-version-of-catonkeyboards-magic-girl.png",
+                cohort_dir / "vn-characters.png",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    assert sample is not None and sample.is_file()
 
     pipe = CharacterVectorPipeline(work_dir=tmp_path / "work", output_dir=tmp_path / "out")
 

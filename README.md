@@ -49,13 +49,19 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
 
-将离线视觉解析权重放入项目根目录的 `models/` 文件夹后，可运行自检确认就绪状态与 GPU/CPU 推理设备：
+首次执行 `run.bat`、运行 `lcvg serve` / `render`，或直接执行以下命令，系统会自动下载与当前版本匹配的视觉模型并校验 SHA-256 哈希与目录结构（支持 `HF_ENDPOINT` 与 `hf-mirror.com` 自动回退；纯离线环境可加 `--offline` 或设置 `LCVG_OFFLINE=1`）：
 
 ```powershell
-.\.venv\Scripts\python.exe -m lcvg check
+.\.venv\Scripts\python.exe -m lcvg models
 ```
 
-所需本地权重说明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+也可以随时检查本地权重哈希完整性与 GPU/CPU 推理设备：
+
+```powershell
+.\.venv\Scripts\python.exe -m lcvg check --verify
+```
+
+模型明细与上游许可说明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ### 2. 启动本地交互工作台（推荐）
 

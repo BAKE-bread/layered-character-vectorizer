@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -42,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--mask", type=Path, help="可选外部前景灰度蒙版")
     p_render.add_argument("--no-sam2", action="store_true", help="跳过 SAM 2.1 边界精修以加速 CPU 推理")
     p_render.add_argument("--no-cache", action="store_true", help="忽略并跳过 work/ 缓存")
+    p_render.add_argument("--offline", action="store_true", help="严格离线模式，不自动下载缺失模型")
 
     # 2. batch: read-only directory/list -> output bundles + comparison montage
     p_batch = sub.add_parser("batch", help="批量转换多张角色图并生成总览对照图（不修改原文件）")
@@ -49,15 +51,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("-o", "--output-dir", type=Path, default=OUTPUT_DIR / "batch", help="批量输出目录")
     p_batch.add_argument("--presets", nargs="+", choices=list(PRESETS), default=["standard"], help="同时导出的预设列表")
     p_batch.add_argument("--no-sam2", action="store_true")
+    p_batch.add_argument("--offline", action="store_true", help="严格离线模式，不自动下载缺失模型")
 
     # 3. check: model & storage readiness
-    sub.add_parser("check", help="检查本地模型就绪状态、硬件加速与缓存目录")
+    p_check = sub.add_parser("check", help="检查本地模型就绪状态、硬件加速与缓存目录")
+    p_check.add_argument("--verify", action="store_true", help="额外校验本地模型文件 SHA-256")
 
-    # 4. serve: launch local Web Studio
+    # 4. models: pinned download & SHA-256 verification
+    p_models = sub.add_parser("models", help="自动下载并 SHA-256 校验适配版本的离线视觉模型")
+    p_models.add_argument("--verify", action="store_true", help="仅校验本地 models/ 文件完整性，不执行下载")
+    p_models.add_argument("--repair", action="store_true", help="发现缺失或哈希不匹配时重新下载并覆盖")
+    p_models.add_argument("--core-only", action="store_true", help="仅处理核心必选模型（不含 DWPose / SAM2）")
+    p_models.add_argument("--all", action="store_true", help="同时包含可选的 DWPose 与 SAM 2.1 权重")
+    p_models.add_argument("--mirror", type=str, default=None, help="指定 Hugging Face 镜像站，例如 https://hf-mirror.com")
+
+    # 5. serve: launch local Web Studio
     p_serve = sub.add_parser("serve", help="启动本地角色分层矢量工作台")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=7870)
     p_serve.add_argument("--no-browser", action="store_true")
+    p_serve.add_argument("--offline", action="store_true", help="严格离线模式，不在启动时自动补全缺失模型")
 
     return parser
 
@@ -78,11 +91,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     pipe = CharacterVectorPipeline()
 
     if args.command == "check":
-        info = {
+        info: dict[str, object] = {
             "models": GLOBAL_HUB.readiness().to_dict(),
             "storage": pipe.storage_info(),
         }
+        if args.verify:
+            info["verification"] = GLOBAL_HUB.verify_models(include_optional=True)
         print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "models":
+        include_optional = not args.core_only
+        include_sam2 = True if args.all else (False if args.core_only else None)
+        if args.verify and not args.repair:
+            report = GLOBAL_HUB.verify_models(include_optional=include_optional)
+            print(json.dumps({"models_dir": str(GLOBAL_HUB.models_dir), "files": report}, indent=2, ensure_ascii=False))
+            all_ok = all(item["status"] == "ok" for item in report.values())
+            return 0 if all_ok else 1
+        result = GLOBAL_HUB.ensure_models(
+            include_optional=include_optional,
+            include_sam2=include_sam2,
+            auto_download=True,
+            repair_mismatched=bool(args.repair),
+            mirror=args.mirror,
+            progress_cb=lambda msg: print(f"[lcvg] {msg}", file=sys.stderr),
+        )
+        print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "render":
@@ -98,6 +132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.source,
             cfg,
             use_cache=not args.no_cache,
+            auto_download=False if args.offline else None,
             user_mask_path=args.mask,
             progress_cb=lambda msg: print(f"[lcvg] {msg}", file=sys.stderr),
         )
@@ -149,7 +184,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 for p_idx, preset_name in enumerate(args.presets):
                     cfg = resolve_config(preset_name, use_sam2=False if args.no_sam2 else None)
-                    res = pipe.run_file(fpath, cfg, use_cache=True)
+                    res = pipe.run_file(
+                        fpath,
+                        cfg,
+                        use_cache=True,
+                        auto_download=False if args.offline else None,
+                    )
                     saved = res.save_bundle(out_root / out_folder_name, stem=preset_name)
                     cols.append((preset_name.capitalize(), res.preview))
                     if p_idx == 0:
@@ -180,6 +220,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if any(item["status"] == "ok" for item in summary) else 1
 
     if args.command == "serve":
+        offline_env = os.environ.get("LCVG_OFFLINE", "").strip().lower() in {"1", "true", "yes"}
+        if not args.offline and not offline_env:
+            try:
+                GLOBAL_HUB.ensure_models(
+                    include_optional=True,
+                    auto_download=True,
+                    progress_cb=lambda msg: print(f"[lcvg] {msg}", file=sys.stderr),
+                )
+            except Exception as exc:
+                print(f"[lcvg] 模型自动准备提示：{exc}", file=sys.stderr)
+
         from lcvg.server import run_server
 
         return run_server(host=args.host, port=args.port, open_browser=not args.no_browser)
